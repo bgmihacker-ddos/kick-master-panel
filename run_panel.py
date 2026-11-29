@@ -56,7 +56,7 @@ async def render_keepalive_pinger_task(workers: list, interval_seconds: int = 12
     await asyncio.sleep(10)
     import aiohttp
 
-    self_url = os.environ.get("RENDER_EXTERNAL_URL") or "https://kick-master-panel-pwz6.onrender.com"
+    self_url = os.environ.get("RENDER_EXTERNAL_URL") or "https://kick-master-panel-1ccy.onrender.com"
 
     while True:
         try:
