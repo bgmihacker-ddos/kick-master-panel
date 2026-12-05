@@ -11,6 +11,7 @@ import json
 import random
 import asyncio
 import logging
+import threading
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any
 from loguru import logger
@@ -32,8 +33,8 @@ class MasterCrossBetEngine:
         self.enabled = self.config.get("enabled", True)
         self.hero_alias = self.config.get("hero_alias", "4 valo 01")
         self.hero_aliases = self.config.get("hero_aliases", [
-            "Main Account", "second account", "3 nand 549", "4 valo 01", "5 raju",
-            "npfc0912", "n9654", "n09144", "reward0912", "valo02"
+            "Main Account", "second account", "3 nand 549", "4 valo 01",
+            "5 raju", "npfc0912", "n9654", "n09144"
         ])
         self.hero_accounts_map = self.config.get("hero_accounts", {})
         self.hero_token = self.config.get("hero_token")
@@ -47,32 +48,50 @@ class MasterCrossBetEngine:
             "soulaman", "xyroplayzz", "hydraflick", "s8ul_sid", "klurge",
             "harshkhelraay", "soulzeref", "nonstopgaming", "pinkcess", "binks69",
             "sikhwarrior", "sherlock", "8bit_goldy", "mortal", "soymamazon",
-            "zyrorewards", "barisg", "combatry", "cuffem", "adinross", "sandraskins"
+            "zyrorewards", "levo", "barisg"
         ])
 
         self.processed_predictions = set()
         self.first_seen_predictions: Dict[str, float] = {}
+        self._recently_live_preds: Dict[str, float] = {}
+        self._last_429_warn: float = 0.0
+        self._thread_local = threading.local()
         self.active_prediction: Optional[Dict[str, Any]] = None
         self.bet_history: List[Dict[str, Any]] = []
         self._is_stopped = False
 
-    def fetch_streamer_prediction(self, streamer: str) -> Optional[Dict[str, Any]]:
-        """Fetch latest prediction payload directly from Kick API using curl_cffi (No proxy)."""
-        url = f"https://kick.com/api/v2/channels/{streamer}/predictions/latest"
-        from curl_cffi import requests
-        try:
+    def _get_http_session(self):
+        sess = getattr(self._thread_local, "sess", None)
+        if sess is None:
+            from curl_cffi import requests
             sess = requests.Session(impersonate="chrome120")
             sess.headers.update({
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 "Accept": "application/json, text/plain, */*",
+                "Cache-Control": "no-cache",
                 "Origin": "https://kick.com",
-                "Referer": f"https://kick.com/{streamer}"
             })
-            resp = sess.get(url, timeout=5)
+            self._thread_local.sess = sess
+        return sess
+
+    def fetch_streamer_prediction(self, streamer: str) -> Optional[Dict[str, Any]]:
+        """Fetch latest prediction payload directly from Kick API reusing TLS session."""
+        url = f"https://kick.com/api/v2/channels/{streamer}/predictions/latest"
+        try:
+            sess = self._get_http_session()
+            headers = {"Referer": f"https://kick.com/{streamer}/"}
+            if self.hero_token:
+                headers["Authorization"] = f"Bearer {self.hero_token}"
+            resp = sess.get(url, headers=headers, timeout=5)
             if resp.status_code == 200:
                 return resp.json()
-        except Exception:
-            pass
+            if resp.status_code in (403, 429):
+                now = time.time()
+                if now - self._last_429_warn >= 30:
+                    self._last_429_warn = now
+                    logger.warning(f"[MasterCrossBet] Kick predictions poll HTTP {resp.status_code} on {streamer}")
+        except Exception as e:
+            logger.debug(f"[MasterCrossBet] Poll error for {streamer}: {e}")
         return None
 
     def parse_prediction(self, raw_data: Any) -> Optional[Dict[str, Any]]:
@@ -297,77 +316,114 @@ class MasterCrossBetEngine:
         hero_accs = sorted(hero_accs, key=lambda a: a.get("actual_pts", 0), reverse=True)
         executed_bets: List[Dict[str, Any]] = []
 
-        # 1. Single-Spearhead Hero Task (Only #1 Closest-to-Redeem Hero bets so 100% of Hero winnings go to ONE account!)
-        async def dispatch_spearhead_hero() -> Optional[Dict[str, Any]]:
+        # 1. Collect all points into the Main 8 Accounts on miner-2 (every eligible Main bets hero_outcome concurrently)
+        async def dispatch_main_collectors() -> List[Dict[str, Any]]:
             if not hero_accs:
-                return None
-            top_hero = hero_accs[0]
-            h_alias = top_hero["alias"]
-            balance = top_hero.get("actual_pts", 0)
-            logger.info(
-                f"🏆 Single-Spearhead Hero (Closest to Redeem): [{h_alias}] with {balance:,} pts on {streamer} (other {max(0, len(hero_accs)-1)} Heroes hold safely)"
-            )
+                return []
 
             vp_upi_priority = streamer.lower() in {"harshkhelraay", "s8ul_sid", "hydraflick", "nonstopgaming", "soulzeref", "klurge", "binks69"}
+            eligible_mains = [h for h in hero_accs if h.get("actual_pts", 0) >= 10]
+            if not eligible_mains:
+                return []
 
-            if strategy == "controlled_funnel":
-                amt = max(10, min(self.max_hero_bet, int(balance * self.hero_bet_pct))) if balance >= 10 else 10
-            elif strategy == "statistical_edge":
-                pct = 0.32 if vp_upi_priority else 0.26
-                cap = 8000 if vp_upi_priority else 5500
-                amt = max(10, min(cap, int(balance * pct))) if balance >= 10 else 10
-            elif strategy == "consensus_funnel":
-                high_conf = analysis.get("consensus_pct", 55.0) >= 65.0 and analysis.get("total_voters", 0) >= 20
-                if high_conf:
-                    bet_pct = 0.30 if vp_upi_priority else 0.24
-                    cap = 6000 if vp_upi_priority else 4000
+            logger.info(
+                f"🏆 Main Collector Group ({len(eligible_mains)}/{len(hero_accs)} active on {streamer}): "
+                + ", ".join(f"{h['alias']}={h.get('actual_pts', 0):,}" for h in eligible_mains)
+            )
+
+            main_batches: Dict[Any, List[Dict[str, Any]]] = {}
+            main_meta: Dict[str, Dict[str, Any]] = {}
+
+            for h in eligible_mains:
+                h_alias = h["alias"]
+                balance = h.get("actual_pts", 0)
+
+                if strategy == "controlled_funnel":
+                    amt = max(10, min(self.max_hero_bet, int(balance * min(self.hero_bet_pct, 0.45))))
+                elif strategy == "statistical_edge":
+                    pct = 0.25 if vp_upi_priority else 0.20
+                    cap = 3500 if vp_upi_priority else 2500
+                    amt = max(10, min(cap, int(balance * pct)))
+                elif strategy == "consensus_funnel":
+                    high_conf = analysis.get("consensus_pct", 55.0) >= 65.0 and analysis.get("total_voters", 0) >= 20
+                    if high_conf:
+                        bet_pct = 0.22 if vp_upi_priority else 0.16
+                        cap = 2500 if vp_upi_priority else 1800
+                    else:
+                        bet_pct = 0.15 if vp_upi_priority else 0.12
+                        cap = 1500 if vp_upi_priority else 1000
+                    amt = max(10, min(cap, int(balance * bet_pct)))
+                elif strategy == "random_gamble":
+                    # 50/50 Coin Flip / Dice: CAPITAL PRESERVATION MODE (3%, max 150 pts)
+                    amt = max(10, min(150, int(balance * 0.03)))
                 else:
-                    bet_pct = 0.20 if vp_upi_priority else 0.16
-                    cap = 3000 if vp_upi_priority else 2000
-                amt = max(10, min(cap, int(balance * bet_pct))) if balance >= 10 else 10
-            elif strategy == "random_gamble":
-                # 50/50 Coin Flip / Dice: CAPITAL PRESERVATION MODE (3%, max 150 pts)
-                amt = max(10, min(150, int(balance * 0.03))) if balance >= 10 else 10
-            else:
-                # Balanced arbitrage: guarded 10% (max 750 VP/UPI or 500 std)
-                cap = 750 if vp_upi_priority else 500
-                amt = max(10, min(cap, int(balance * 0.10))) if balance >= 10 else 10
+                    # Balanced arbitrage: guarded 8% (max 400 VP/UPI or 300 std)
+                    cap = 400 if vp_upi_priority else 300
+                    amt = max(10, min(cap, int(balance * 0.08)))
 
-            logger.info(f"👑 Executing Spearhead Hero [{h_alias}] bet on '{hero_title}' ({amt:,} pts)...")
-            res = await top_hero["worker"].send_bet(h_alias, streamer, hero_id, amt)
-            if res.get("success"):
-                logger.success(f"👑 Spearhead [{h_alias}] bet placed via worker node! Amount: {amt} pts")
-                return {
-                    "account": h_alias,
-                    "worker": top_hero["worker"].name,
-                    "role": "PRIMARY_HERO_COLLECTOR",
-                    "outcome": hero_title,
+                w = h["worker"]
+                main_batches.setdefault(w, []).append({
+                    "alias": h_alias,
+                    "streamer": streamer,
+                    "outcome_id": hero_id,
                     "amount": amt,
-                    "status": "success"
-                }
+                })
+                main_meta[h_alias] = {"worker": w, "amount": amt}
 
-            h_token = self.hero_accounts_map.get(h_alias, {}).get("token") or (self.hero_token if h_alias == self.hero_alias else None)
-            if h_token:
-                try:
-                    from kick_prediction import KickPrediction
-                    pred_client = KickPrediction(proxy=None)
-                    ok, vote_res = await asyncio.to_thread(
-                        pred_client.vote_prediction,
-                        streamer, hero_id, amt, h_token
-                    )
-                    if ok:
-                        logger.success(f"👑 Spearhead [{h_alias}] direct bet placed! Result: {vote_res}")
-                        return {
-                            "account": h_alias,
-                            "worker": top_hero["worker"].name + " (Direct Kick API)",
+            ok_mains: List[Dict[str, Any]] = []
+            placed_aliases = set()
+            for w, items in main_batches.items():
+                results = await w.send_bet_batch(items)
+                for r in results:
+                    if isinstance(r, dict) and r.get("success"):
+                        al = r.get("alias")
+                        placed_aliases.add(al)
+                        amt_used = r.get("amount", main_meta[al]["amount"])
+                        ok_mains.append({
+                            "account": al,
+                            "worker": w.name,
                             "role": "PRIMARY_HERO_COLLECTOR",
                             "outcome": hero_title,
-                            "amount": amt,
-                            "status": "success"
-                        }
-                except Exception as e:
-                    logger.error(f"Error placing direct Spearhead [{h_alias}] bet: {e}")
-            return None
+                            "amount": amt_used,
+                            "status": "success",
+                        })
+
+            # Direct Kick API fallback for any Main account that missed batch dispatch
+            missed = [h for h in eligible_mains if h["alias"] not in placed_aliases]
+            if missed:
+                from kick_prediction import KickPrediction
+                async def _fallback_one(h):
+                    h_alias = h["alias"]
+                    amt = main_meta[h_alias]["amount"]
+                    h_token = self.hero_accounts_map.get(h_alias, {}).get("token") or (self.hero_token if h_alias == self.hero_alias else None)
+                    if not h_token:
+                        return None
+                    try:
+                        pred_client = KickPrediction(proxy=None)
+                        ok, _ = await asyncio.to_thread(pred_client.vote_prediction, streamer, hero_id, amt, h_token)
+                        if ok:
+                            return {
+                                "account": h_alias,
+                                "worker": h["worker"].name + " (Direct Kick API)",
+                                "role": "PRIMARY_HERO_COLLECTOR",
+                                "outcome": hero_title,
+                                "amount": amt,
+                                "status": "success",
+                            }
+                    except Exception as e:
+                        logger.debug(f"Direct fallback error [{h_alias}]: {e}")
+                    return None
+
+                fb_res = await asyncio.gather(*[_fallback_one(h) for h in missed], return_exceptions=True)
+                for r in fb_res:
+                    if isinstance(r, dict):
+                        ok_mains.append(r)
+
+            logger.success(
+                f"👑 Main Collectors placed {len(ok_mains)}/{len(eligible_mains)} bets on '{hero_title}' "
+                f"(total={sum(b['amount'] for b in ok_mains):,} pts)"
+            )
+            return ok_mains
 
         # 2. Prepare Feeder Batches Grouped Per Worker (All 7 miners fire concurrently via /api/bet/batch!)
         worker_batches: Dict[Any, List[Dict[str, Any]]] = {}
@@ -430,18 +486,16 @@ class MasterCrossBetEngine:
                     })
             return ok_bets
 
-        # Fire Spearhead Hero + all 7 miner batches simultaneously!
+        # Fire Main 8 Collector Group + all worker feeder batches simultaneously!
         t_start = time.time()
-        all_tasks = [dispatch_spearhead_hero()] + [
+        all_tasks = [dispatch_main_collectors()] + [
             dispatch_worker_feeders(w, items) for w, items in worker_batches.items()
         ]
         gathered = await asyncio.gather(*all_tasks, return_exceptions=True)
 
-        if isinstance(gathered[0], dict):
-            executed_bets.append(gathered[0])
-        for worker_res in gathered[1:]:
-            if isinstance(worker_res, list):
-                executed_bets.extend(worker_res)
+        for res_list in gathered:
+            if isinstance(res_list, list):
+                executed_bets.extend(res_list)
         elapsed_sec = round(time.time() - t_start, 2)
 
         # Record in history
@@ -477,6 +531,8 @@ class MasterCrossBetEngine:
             if not analysis:
                 return
 
+            self._recently_live_preds[streamer] = time.time()
+
             pred_id = pred_obj["id"]
             if pred_id in self.processed_predictions:
                 analysis["auto_executed"] = True
@@ -506,7 +562,7 @@ class MasterCrossBetEngine:
 
             voters = analysis.get("total_voters", 0)
             strategy = analysis.get("strategy")
-            late_remaining_trigger = max(10, min(20, int(duration * 0.22)))
+            late_remaining_trigger = max(12, min(22, int(duration * 0.28)))
             max_wait_elapsed = 18 if duration <= 90 else 28
 
             # Wait briefly for real chat votes on standard predictions; fast <8s dispatch handles short 60s preds safely
@@ -538,28 +594,33 @@ class MasterCrossBetEngine:
             logger.debug(f"[StreamerCheck] {streamer} notice: {e}")
 
     async def run_loop(self):
-        """Central loop monitoring live predictions efficiently (polls live channels every 3s, full roster every 45s)."""
+        """Central loop monitoring live predictions concurrently (live channels every 2.5s, full sweep every 15s)."""
         logger.info("🎲 Master Cross-Bet Engine active: monitoring live predictions concurrently")
-        await asyncio.sleep(3)
+        await asyncio.sleep(2)
         cycle = 0
 
         while not self._is_stopped:
             cycle += 1
             try:
-                live_set = set()
+                now = time.time()
+                live_set = {
+                    s for s, ts in list(self._recently_live_preds.items())
+                    if (now - ts) < 900
+                }
                 for w in self.workers:
                     for s_name, is_on in (w.last_status.get("streamers") or {}).items():
                         if is_on:
                             live_set.add(s_name)
 
-                # Full sweep every 15 cycles (~45s) or if live set is empty; otherwise poll live streamers + 1 rotating backup
-                if not live_set or cycle % 15 == 1:
+                # Full sweep every 6 cycles (~15s) or if live_set empty; otherwise poll live_set + 2 rotating channels every 2.5s
+                if not live_set or cycle % 6 == 1:
                     to_check = self.target_streamers
                 else:
                     offline = [s for s in self.target_streamers if s not in live_set]
                     to_check = [s for s in self.target_streamers if s in live_set]
                     if offline:
-                        to_check.append(offline[cycle % len(offline)])
+                        for offset in range(min(2, len(offline))):
+                            to_check.append(offline[(cycle * 2 + offset) % len(offline)])
 
                 tasks = [self.check_single_streamer(s) for s in to_check]
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -568,4 +629,4 @@ class MasterCrossBetEngine:
             except Exception as e:
                 logger.debug(f"[MasterCrossBet] Loop error: {e}")
 
-            await asyncio.sleep(3)
+            await asyncio.sleep(2.5)

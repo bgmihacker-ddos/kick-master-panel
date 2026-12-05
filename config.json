@@ -62,9 +62,7 @@
       "5 raju",
       "npfc0912",
       "n9654",
-      "n09144",
-      "reward0912",
-      "valo02"
+      "n09144"
     ],
     "hero_accounts": {
       "Main Account": {
@@ -105,16 +103,6 @@
       "n09144": {
         "alias": "n09144",
         "token": "450150135|dZ7ONSDD0Eo4S5nrXxdNXbXbqmiMqq2wyabnLx1R",
-        "proxy": null
-      },
-      "reward0912": {
-        "alias": "reward0912",
-        "token": "450116861|jnOBaxsBn42hA5vgDSOyIM5ZkZBUrQ4ENTqoWKKN",
-        "proxy": null
-      },
-      "valo02": {
-        "alias": "valo02",
-        "token": "450144293|f37CJzfDpVhByKKPWAD84yhT53Q116nnOGlSK9DS",
         "proxy": null
       }
     }
@@ -169,9 +157,7 @@
       "5 raju",
       "npfc0912",
       "n9654",
-      "n09144",
-      "reward0912",
-      "valo02"
+      "n09144"
     ],
     "hero_accounts": {
       "Main Account": {
@@ -212,16 +198,6 @@
       "n09144": {
         "alias": "n09144",
         "token": "450150135|dZ7ONSDD0Eo4S5nrXxdNXbXbqmiMqq2wyabnLx1R",
-        "proxy": null
-      },
-      "reward0912": {
-        "alias": "reward0912",
-        "token": "450116861|jnOBaxsBn42hA5vgDSOyIM5ZkZBUrQ4ENTqoWKKN",
-        "proxy": null
-      },
-      "valo02": {
-        "alias": "valo02",
-        "token": "450144293|f37CJzfDpVhByKKPWAD84yhT53Q116nnOGlSK9DS",
         "proxy": null
       }
     }
