@@ -20,17 +20,25 @@
     "pinkcess",
     "xyroplayzz",
     "zyrorewards",
-    "soymamazon"
+    "soymamazon",
+    "levo",
+    "cuffem",
+    "combatry",
+    "barisg",
+    "sandraskins",
+    "adinross",
+    "vickypalami",
+    "lex-play-x"
   ],
   "CrossBet": {
     "enabled": true,
     "hero_alias": "4 valo 01",
     "hero_token": "457580269|dGd5X4LHsmuS0B0CwayArlmOjoshIllkKkVdojl7",
     "hero_proxy": null,
-    "hero_bet_pct": 0.35,
-    "feeder_bet_pct": 0.5,
-    "max_hero_bet": 15000,
-    "max_feeder_bet": 5000,
+    "hero_bet_pct": 0.5,
+    "feeder_bet_pct": 0.7,
+    "max_hero_bet": 25000,
+    "max_feeder_bet": 10000,
     "min_consensus_pct": 55.0,
     "streamers": [
       "harshkhelraay",
@@ -48,7 +56,15 @@
       "pinkcess",
       "xyroplayzz",
       "zyrorewards",
-      "soymamazon"
+      "soymamazon",
+      "levo",
+      "cuffem",
+      "combatry",
+      "barisg",
+      "sandraskins",
+      "adinross",
+      "vickypalami",
+      "lex-play-x"
     ],
     "hero_aliases": [
       "Main Account",

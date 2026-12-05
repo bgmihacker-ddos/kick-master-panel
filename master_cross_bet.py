@@ -5,6 +5,7 @@ Coordinates point funneling into Hero accounts (dynamically prioritizing account
 and executing delta-neutral / liquidity hedging across the entire fleet.
 """
 
+import re
 import time
 import json
 import random
@@ -175,10 +176,12 @@ class MasterCrossBetEngine:
             out_no = None
             out_yes = None
             for o in outcomes:
-                ot = (o.get("title") or "").strip().lower()
-                if any(neg == ot or neg in ot.split() for neg in ["no", "nahi", "nah", "lose", "dip", "har", "out", "dead", "nhi"]):
+                ot_raw = (o.get("title") or "").strip().lower()
+                ot = re.sub(r"[^a-z0-9\s]", "", ot_raw).strip()
+                words = ot.split()
+                if any(neg == ot or neg in words for neg in ["no", "nahi", "nah", "nope", "lose", "loss", "dip", "har", "out", "dead", "nhi", "fail"]):
                     out_no = o
-                elif any(pos == ot or pos in ot.split() for pos in ["yes", "haan", "win", "live", "chicken"]):
+                elif any(pos == ot or pos in words for pos in ["yes", "haan", "win", "live", "chicken", "pass"]):
                     out_yes = o
 
             if out_no and out_yes:
@@ -310,24 +313,25 @@ class MasterCrossBetEngine:
             if strategy == "controlled_funnel":
                 amt = max(10, min(self.max_hero_bet, int(balance * self.hero_bet_pct))) if balance >= 10 else 10
             elif strategy == "statistical_edge":
-                pct = 0.30 if vp_upi_priority else 0.25
-                cap = 4000 if vp_upi_priority else 3000
+                pct = 0.32 if vp_upi_priority else 0.26
+                cap = 8000 if vp_upi_priority else 5500
                 amt = max(10, min(cap, int(balance * pct))) if balance >= 10 else 10
             elif strategy == "consensus_funnel":
                 high_conf = analysis.get("consensus_pct", 55.0) >= 65.0 and analysis.get("total_voters", 0) >= 20
                 if high_conf:
-                    bet_pct = 0.25 if vp_upi_priority else 0.22
-                    cap = 3500 if vp_upi_priority else 2500
+                    bet_pct = 0.30 if vp_upi_priority else 0.24
+                    cap = 6000 if vp_upi_priority else 4000
                 else:
-                    bet_pct = 0.18 if vp_upi_priority else 0.15
-                    cap = 1600 if vp_upi_priority else 1200
+                    bet_pct = 0.20 if vp_upi_priority else 0.16
+                    cap = 3000 if vp_upi_priority else 2000
                 amt = max(10, min(cap, int(balance * bet_pct))) if balance >= 10 else 10
             elif strategy == "random_gamble":
                 # 50/50 Coin Flip / Dice: CAPITAL PRESERVATION MODE (3%, max 150 pts)
                 amt = max(10, min(150, int(balance * 0.03))) if balance >= 10 else 10
             else:
-                # Balanced arbitrage: conservative 5% (max 250 pts)
-                amt = max(10, min(250, int(balance * 0.05))) if balance >= 10 else 10
+                # Balanced arbitrage: guarded 10% (max 750 VP/UPI or 500 std)
+                cap = 750 if vp_upi_priority else 500
+                amt = max(10, min(cap, int(balance * 0.10))) if balance >= 10 else 10
 
             logger.info(f"👑 Executing Spearhead Hero [{h_alias}] bet on '{hero_title}' ({amt:,} pts)...")
             res = await top_hero["worker"].send_bet(h_alias, streamer, hero_id, amt)
@@ -379,11 +383,11 @@ class MasterCrossBetEngine:
                 out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
                 amt = max(10, min(self.max_feeder_bet, int(balance * self.feeder_bet_pct)))
             elif strategy == "statistical_edge":
-                pick_hero_side = (idx % 5 == 0)
+                pick_hero_side = (idx % 8 == 0)
                 out_id = hero_id if pick_hero_side else feeder_id
                 out_title = hero_title if pick_hero_side else feeder_title
                 role = "ARBITRAGE_HEDGE" if pick_hero_side else "ODDS_PUMP"
-                amt = max(10, min(1000, int(balance * 0.25)))
+                amt = max(10, min(3000, int(balance * 0.45)))
             elif strategy == "random_gamble":
                 pick_hero_side = (idx % 2 == 0)
                 out_id = hero_id if pick_hero_side else feeder_id
@@ -392,13 +396,13 @@ class MasterCrossBetEngine:
                 amt = max(10, min(250, int(balance * 0.15)))
             elif strategy == "consensus_funnel":
                 out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
-                amt = max(10, min(self.max_feeder_bet, int(balance * self.feeder_bet_pct)))
+                amt = max(10, min(max(self.max_feeder_bet, 6000), int(balance * max(self.feeder_bet_pct, 0.60))))
             else:
-                pick_hero_side = (idx % 3 == 0)
+                pick_hero_side = (idx % 4 == 0)
                 out_id = hero_id if pick_hero_side else feeder_id
                 out_title = hero_title if pick_hero_side else feeder_title
                 role = "ARBITRAGE_HEDGE" if pick_hero_side else "LIQUIDITY_DONOR"
-                amt = max(10, min(500, int(balance * 0.20)))
+                amt = max(10, min(1000, int(balance * 0.25)))
 
             w = acc["worker"]
             worker_batches.setdefault(w, []).append({
