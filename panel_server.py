@@ -52,6 +52,7 @@ class PanelServer:
         self.app.router.add_get("/api/stats", self.handle_get_stats)
         self.app.router.add_get("/api/accounts", self.handle_get_accounts)
         self.app.router.add_get("/api/prediction", self.handle_get_prediction)
+        self.app.router.add_get("/api/learning", self.handle_get_learning)
         self.app.router.add_post("/api/bet/trigger", self.handle_trigger_bet)
         self.app.router.add_post("/api/redeem/trigger", self.handle_trigger_redeem)
         self.app.router.add_post("/api/streamer/set", self.handle_set_streamer)
@@ -96,6 +97,12 @@ class PanelServer:
             "available_rewards": self.auto_redeem_engine.available_rewards if self.auto_redeem_engine else []
         }
 
+        learning_info = (
+            self.cross_bet_engine.learning_tracker.summary(self.target_streamers)
+            if self.cross_bet_engine and getattr(self.cross_bet_engine, "learning_tracker", None)
+            else {}
+        )
+
         resp = web.json_response({
             "workers": worker_statuses,
             "target_streamers": self.target_streamers,
@@ -105,10 +112,19 @@ class PanelServer:
             "active_miners_count": sum(1 for w in worker_statuses if w.get("status") == "online"),
             "active_prediction": active_pred,
             "bet_history": history,
-            "auto_redeem": auto_redeem_info
+            "auto_redeem": auto_redeem_info,
+            "cross_bet_learning": learning_info
         })
         resp.enable_compression()
         return resp
+
+    async def handle_get_learning(self, request: web.Request) -> web.Response:
+        learning_info = (
+            self.cross_bet_engine.learning_tracker.summary(self.target_streamers)
+            if self.cross_bet_engine and getattr(self.cross_bet_engine, "learning_tracker", None)
+            else {}
+        )
+        return web.json_response({"streamers": learning_info})
 
     async def handle_get_accounts(self, request: web.Request) -> web.Response:
         tasks = [w.fetch_accounts() for w in self.workers]

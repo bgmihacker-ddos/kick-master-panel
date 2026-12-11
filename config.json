@@ -21,7 +21,11 @@
     "zyrorewards",
     "soymamazon",
     "levo",
-    "barisg"
+    "barisg",
+    "sandraskins",
+    "konvy",
+    "cuffem",
+    "combatry"
   ],
   "CrossBet": {
     "enabled": true,
@@ -32,7 +36,7 @@
     "feeder_bet_pct": 0.7,
     "max_hero_bet": 25000,
     "max_feeder_bet": 10000,
-    "min_consensus_pct": 55.0,
+    "min_consensus_pct": 54.0,
     "streamers": [
       "harshkhelraay",
       "s8ul_sid",
@@ -50,7 +54,11 @@
       "zyrorewards",
       "soymamazon",
       "levo",
-      "barisg"
+      "barisg",
+      "sandraskins",
+      "konvy",
+      "cuffem",
+      "combatry"
     ],
     "hero_aliases": [
       "Main Account",
