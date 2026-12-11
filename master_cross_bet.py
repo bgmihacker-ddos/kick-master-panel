@@ -53,6 +53,17 @@ def _next_reward_target(streamer: str, balance: int) -> Optional[int]:
     return None
 
 
+def _reward_lock_surplus(streamer: str, balance: int) -> Optional[int]:
+    """If balance sits within +15% above an unlocked reward milestone, return surplus above it (so reward isn't lost)."""
+    unlocked = [m for m in sorted(_REWARD_MILESTONES.get(streamer.lower(), [])) if balance >= m]
+    if not unlocked:
+        return None
+    top_unlocked = unlocked[-1]
+    if balance < int(top_unlocked * 1.15):
+        return max(0, balance - top_unlocked)
+    return None
+
+
 # Tiered Main weights by (strategy, rank_bucket): rank 0=#1 Lead, 1=#2-#3 Runners-up, 2=#4-#8 Support
 # Values: (vp_pct, vp_cap, std_pct, std_cap)
 _MAIN_TIER_PARAMS: Dict[str, Dict[int, tuple]] = {
@@ -103,6 +114,9 @@ class StreamerLearningTracker:
             "seeded_preds": int(seed.get("seeded_preds", 0)),
             "win_rate": seed.get("win_rate"),
             "live_preds_seen": 0,
+            "live_wins": 0,
+            "live_losses": 0,
+            "consecutive_losses": 0,
             "recent_pred_ts": [],
             "live_hours_ist": {},
             "live_ticks": 0,
@@ -175,6 +189,29 @@ class StreamerLearningTracker:
         hours[hr_key] = max(1, int(hours.get(hr_key, 0)))
         self._save(force=True)
 
+    def record_resolution(self, streamer: str, pred_id: str, won: bool):
+        key = streamer.lower()
+        entry = self.data.setdefault(key, self._default_entry(key))
+        resolved_ids = entry.setdefault("_resolved_ids", [])
+        if pred_id in resolved_ids:
+            return
+        resolved_ids.append(pred_id)
+        if len(resolved_ids) > 100:
+            del resolved_ids[:-100]
+
+        if won:
+            entry["live_wins"] = int(entry.get("live_wins", 0)) + 1
+            entry["consecutive_losses"] = 0
+        else:
+            entry["live_losses"] = int(entry.get("live_losses", 0)) + 1
+            entry["consecutive_losses"] = int(entry.get("consecutive_losses", 0)) + 1
+
+        lw = int(entry.get("live_wins", 0))
+        ll = int(entry.get("live_losses", 0))
+        if (lw + ll) >= 3:
+            entry["win_rate"] = round(lw / (lw + ll), 3)
+        self._save(force=True)
+
     def get_profile(self, streamer: str) -> Dict[str, Any]:
         key = streamer.lower()
         entry = self.data.get(key) or self._default_entry(key)
@@ -206,6 +243,11 @@ class StreamerLearningTracker:
         if win_rate is not None and float(win_rate) < 0.45 and seeded >= 10:
             bet_multiplier = min(bet_multiplier, 0.75)
 
+        consec_losses = int(entry.get("consecutive_losses", 0))
+        loss_brake_active = consec_losses >= 2
+        if loss_brake_active:
+            bet_multiplier = round(min(bet_multiplier * 0.50, 0.60), 2)
+
         hours_map = entry.get("live_hours_ist", {})
         peak_hours_ist = [
             int(h) for h, _ in sorted(hours_map.items(), key=lambda kv: kv[1], reverse=True)[:5]
@@ -217,6 +259,10 @@ class StreamerLearningTracker:
             "preds_per_hour": preds_per_hour,
             "bet_multiplier": bet_multiplier,
             "live_preds_seen": int(entry.get("live_preds_seen", 0)),
+            "live_wins": int(entry.get("live_wins", 0)),
+            "live_losses": int(entry.get("live_losses", 0)),
+            "consecutive_losses": consec_losses,
+            "loss_brake_active": loss_brake_active,
             "seeded_preds": seeded,
             "win_rate": win_rate,
             "peak_hours_ist": peak_hours_ist,
@@ -262,6 +308,7 @@ class MasterCrossBetEngine:
         self.processed_predictions = set()
         self.first_seen_predictions: Dict[str, float] = {}
         self._recently_live_preds: Dict[str, float] = {}
+        self._pending_resolutions: Dict[str, Dict[str, Any]] = {}
         self._last_429_warn: float = 0.0
         self._thread_local = threading.local()
         self.active_prediction: Optional[Dict[str, Any]] = None
@@ -545,11 +592,28 @@ class MasterCrossBetEngine:
             "soulzeref", "klurge", "binks69", "soulaman", "mortal", "sikhwarrior", "barisg", "levo"
         }
 
-        # Precompute Tiered Main amounts so Smart Feeder Scaling knows exact Mains stake & pool capture share!
-        eligible_mains = [h for h in hero_accs if h.get("actual_pts", 0) >= 10]
+        # Precompute Tiered Main amounts + Reward Lock Shield + +EV Odds Guard
+        eligible_mains = []
+        locked_mains = []
+        for h in hero_accs:
+            bal = h.get("actual_pts", 0)
+            if bal < 10:
+                continue
+            surplus = _reward_lock_surplus(streamer, bal)
+            if surplus is not None and surplus < 10:
+                locked_mains.append((h["alias"], bal))
+                continue
+            eligible_mains.append((h, surplus))
+
+        if locked_mains:
+            logger.info(
+                f"🛡️ [RewardLockShield] Holding unlocked reward buffer safe on {streamer}: "
+                + ", ".join(f"{al}({b:,})" for al, b in locked_mains)
+            )
+
         solo_finish_target = None
         if eligible_mains and strategy != "random_gamble":
-            lead_bal = eligible_mains[0].get("actual_pts", 0)
+            lead_bal = eligible_mains[0][0].get("actual_pts", 0)
             target_cost = _next_reward_target(streamer, lead_bal)
             if target_cost and lead_bal >= int(target_cost * 0.75):
                 solo_finish_target = target_cost
@@ -569,7 +633,7 @@ class MasterCrossBetEngine:
         else:
             tier_key = "balanced_arbitrage"
 
-        for rank_idx, h in enumerate(eligible_mains):
+        for rank_idx, (h, surplus_cap) in enumerate(eligible_mains):
             h_alias = h["alias"]
             balance = h.get("actual_pts", 0)
             if strategy == "random_gamble":
@@ -583,10 +647,12 @@ class MasterCrossBetEngine:
                 vp_pct, vp_cap, std_pct, std_cap = _MAIN_TIER_PARAMS[tier_key][tier_bucket]
                 base_pct = vp_pct if vp_upi_priority else std_pct
                 base_cap = vp_cap if vp_upi_priority else std_cap
-                # Apply frequency-adaptive pacing (LOW freq -> 1.35x strike; HIGH freq -> 0.85x compound)
                 scaled_pct = min(0.55, base_pct * freq_mult)
                 scaled_cap = int(base_cap * max(1.0, freq_mult))
                 amt = max(10, min(balance, scaled_cap, int(balance * scaled_pct)))
+
+            if surplus_cap is not None:
+                amt = min(amt, surplus_cap)
 
             w = h["worker"]
             main_batches.setdefault(w, []).append({
@@ -598,16 +664,59 @@ class MasterCrossBetEngine:
             main_meta[h_alias] = {"worker": w, "amount": amt, "rank": rank_idx + 1}
             total_mains_stake += amt
 
+        # Estimate Pool Capture & Projected Odds Guard BEFORE committing large Main stakes
+        hero_pool_pts = int(analysis.get("hero_pool_pts", 0) or 0)
+        feeder_pool_pts = int(analysis.get("feeder_pool_pts", 0) or 0)
+        capture_ratio = total_mains_stake / max(1, total_mains_stake + hero_pool_pts)
+        if capture_ratio >= 0.35 or hero_pool_pts < 40000:
+            capture_mode = "HIGH_CAPTURE"
+            base_feed_pct, base_feed_cap = 0.65, 6500
+        elif capture_ratio >= 0.15 or hero_pool_pts < 120000:
+            capture_mode = "MEDIUM_CAPTURE"
+            base_feed_pct, base_feed_cap = 0.45, 3500
+        else:
+            capture_mode = "WHALE_CROWDED_LIGHT"
+            base_feed_pct, base_feed_cap = 0.15, 500
+
+        late_mains_only = bool(analysis.get("late_mains_only"))
+        est_feeder_pump = 0
+        if not late_mains_only and strategy != "random_gamble":
+            eff_pct_est = min(0.80, base_feed_pct * freq_mult)
+            eff_cap_est = int(base_feed_cap * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+            est_feeder_pump = sum(
+                min(acc.get("actual_pts", 0), eff_cap_est, int(acc.get("actual_pts", 0) * eff_pct_est))
+                for acc in other_accs if acc.get("actual_pts", 0) >= 10
+            )
+
+        total_est_pool = hero_pool_pts + total_mains_stake + feeder_pool_pts + est_feeder_pump
+        projected_odds = (total_est_pool / max(1, hero_pool_pts + total_mains_stake)) if total_est_pool > 0 else float(analysis.get("hero_odds", 2.0) or 2.0)
+
+        low_odds_guard = False
+        min_ev_odds = 1.22 if strategy == "statistical_edge" else (1.30 if strategy in ("consensus_funnel", "contrarian_funnel", "balanced_arbitrage") else 1.0)
+        if hero_pool_pts > 0 and projected_odds < min_ev_odds and total_mains_stake > 0:
+            low_odds_guard = True
+            total_mains_stake = 0
+            for w, items in main_batches.items():
+                for it in items:
+                    it["amount"] = min(it["amount"], 100)
+                    main_meta[it["alias"]]["amount"] = it["amount"]
+                    total_mains_stake += it["amount"]
+            logger.warning(
+                f"🛑 [LowOddsGuard] {streamer} '{analysis.get('title')}' projected_odds={projected_odds:.2f}x < {min_ev_odds:.2f}x "
+                f"— capping Mains <= 100 pts to prevent -EV bleed!"
+            )
+
         # 1. Dispatch Tiered Main Collectors (First 8 Accounts)
         async def dispatch_main_collectors() -> List[Dict[str, Any]]:
             if not eligible_mains:
                 return []
 
             solo_tag = f" | SOLO_FINISH→{solo_finish_target:,}" if solo_finish_target else ""
+            brake_tag = " | LOSS_BRAKE" if freq_profile.get("loss_brake_active") else ""
             logger.info(
                 f"🏆 Main Collector Group ({len(eligible_mains)}/{len(hero_accs)} on {streamer} | "
-                f"freq={freq_tier} {freq_profile['preds_per_hour']}/hr x{freq_mult}{solo_tag} | mains_stake={total_mains_stake:,}): "
-                + ", ".join(f"#{main_meta[h['alias']]['rank']} {h['alias']}={main_meta[h['alias']]['amount']:,}" for h in eligible_mains)
+                f"freq={freq_tier} {freq_profile['preds_per_hour']}/hr x{freq_mult}{solo_tag}{brake_tag} | mains_stake={total_mains_stake:,}): "
+                + ", ".join(f"#{main_meta[h['alias']]['rank']} {h['alias']}={main_meta[h['alias']]['amount']:,}" for h, _ in eligible_mains)
             )
 
             ok_mains: List[Dict[str, Any]] = []
@@ -628,7 +737,7 @@ class MasterCrossBetEngine:
                             "status": "success",
                         })
 
-            missed = [h for h in eligible_mains if h["alias"] not in placed_aliases]
+            missed = [h for h, _ in eligible_mains if h["alias"] not in placed_aliases]
             if missed:
                 from kick_prediction import KickPrediction
                 async def _fallback_one(h):
@@ -665,69 +774,58 @@ class MasterCrossBetEngine:
             return ok_mains
 
         # 2. Smart Pool-Capture Feeder Sizing + Frequency Adaptive Pacing
-        hero_pool_pts = int(analysis.get("hero_pool_pts", 0) or 0)
-        capture_ratio = total_mains_stake / max(1, total_mains_stake + hero_pool_pts)
-        if capture_ratio >= 0.35 or hero_pool_pts < 40000:
-            capture_mode = "HIGH_CAPTURE"
-            base_feed_pct, base_feed_cap = 0.65, 6500
-        elif capture_ratio >= 0.15 or hero_pool_pts < 120000:
-            capture_mode = "MEDIUM_CAPTURE"
-            base_feed_pct, base_feed_cap = 0.45, 3500
-        else:
-            capture_mode = "WHALE_CROWDED_LIGHT"
-            base_feed_pct, base_feed_cap = 0.15, 500
-
         logger.info(
             f"🎯 [PoolCapture] {streamer}: mode={capture_mode} (mains={total_mains_stake:,} vs public_hero={hero_pool_pts:,}, "
-            f"share={capture_ratio*100:.1f}%, freq={freq_tier} x{freq_mult})"
+            f"share={capture_ratio*100:.1f}%, proj_odds={projected_odds:.2f}x, freq={freq_tier} x{freq_mult})"
         )
 
         worker_batches: Dict[Any, List[Dict[str, Any]]] = {}
         feeder_meta: Dict[str, Dict[str, Any]] = {}
 
-        for idx, acc in enumerate(other_accs):
-            balance = acc.get("actual_pts", 0)
-            alias = acc["alias"]
-            if balance < 10:
-                continue
+        if not late_mains_only and not low_odds_guard:
+            for idx, acc in enumerate(other_accs):
+                balance = acc.get("actual_pts", 0)
+                alias = acc["alias"]
+                if balance < 10:
+                    continue
 
-            if strategy == "controlled_funnel":
-                out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
-                amt = max(10, min(self.max_feeder_bet, int(balance * self.feeder_bet_pct)))
-            elif strategy == "statistical_edge":
-                pick_hero_side = (idx % 10 == 0)
-                out_id = hero_id if pick_hero_side else feeder_id
-                out_title = hero_title if pick_hero_side else feeder_title
-                role = "ARBITRAGE_HEDGE" if pick_hero_side else "ODDS_PUMP"
-                eff_pct = min(0.80, base_feed_pct * freq_mult)
-                eff_cap = int(base_feed_cap * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
-                amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
-            elif strategy == "random_gamble":
-                pick_hero_side = (idx % 2 == 0)
-                out_id = hero_id if pick_hero_side else feeder_id
-                out_title = hero_title if pick_hero_side else feeder_title
-                role = "COINFLIP_HEDGE_HERO" if pick_hero_side else "COINFLIP_HEDGE_FEEDER"
-                amt = max(10, min(250, int(balance * 0.15)))
-            elif strategy in ("consensus_funnel", "contrarian_funnel"):
-                out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
-                eff_pct = min(0.80, base_feed_pct * freq_mult)
-                eff_cap = int(max(self.max_feeder_bet, base_feed_cap) * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
-                amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
-            else:
-                pick_hero_side = (idx % 4 == 0)
-                out_id = hero_id if pick_hero_side else feeder_id
-                out_title = hero_title if pick_hero_side else feeder_title
-                role = "ARBITRAGE_HEDGE" if pick_hero_side else "LIQUIDITY_DONOR"
-                amt = max(10, min(balance, 1500, int(balance * 0.30 * freq_mult)))
+                if strategy == "controlled_funnel":
+                    out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
+                    amt = max(10, min(self.max_feeder_bet, int(balance * self.feeder_bet_pct)))
+                elif strategy == "statistical_edge":
+                    pick_hero_side = (idx % 10 == 0)
+                    out_id = hero_id if pick_hero_side else feeder_id
+                    out_title = hero_title if pick_hero_side else feeder_title
+                    role = "ARBITRAGE_HEDGE" if pick_hero_side else "ODDS_PUMP"
+                    eff_pct = min(0.80, base_feed_pct * freq_mult)
+                    eff_cap = int(base_feed_cap * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                    amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
+                elif strategy == "random_gamble":
+                    pick_hero_side = (idx % 2 == 0)
+                    out_id = hero_id if pick_hero_side else feeder_id
+                    out_title = hero_title if pick_hero_side else feeder_title
+                    role = "COINFLIP_HEDGE_HERO" if pick_hero_side else "COINFLIP_HEDGE_FEEDER"
+                    amt = max(10, min(250, int(balance * 0.15)))
+                elif strategy in ("consensus_funnel", "contrarian_funnel"):
+                    out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
+                    eff_pct = min(0.80, base_feed_pct * freq_mult)
+                    eff_cap = int(max(self.max_feeder_bet, base_feed_cap) * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                    amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
+                else:
+                    pick_hero_side = (idx % 4 == 0)
+                    out_id = hero_id if pick_hero_side else feeder_id
+                    out_title = hero_title if pick_hero_side else feeder_title
+                    role = "ARBITRAGE_HEDGE" if pick_hero_side else "LIQUIDITY_DONOR"
+                    amt = max(10, min(balance, 1500, int(balance * 0.30 * freq_mult)))
 
-            w = acc["worker"]
-            worker_batches.setdefault(w, []).append({
-                "alias": alias,
-                "streamer": streamer,
-                "outcome_id": out_id,
-                "amount": amt
-            })
-            feeder_meta[alias] = {"worker": w.name, "role": role, "outcome": out_title, "amount": amt}
+                w = acc["worker"]
+                worker_batches.setdefault(w, []).append({
+                    "alias": alias,
+                    "streamer": streamer,
+                    "outcome_id": out_id,
+                    "amount": amt
+                })
+                feeder_meta[alias] = {"worker": w.name, "role": role, "outcome": out_title, "amount": amt}
 
         async def dispatch_worker_feeders(w: WorkerNodeClient, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             results = await w.send_bet_batch(items)
@@ -780,13 +878,41 @@ class MasterCrossBetEngine:
         analysis["auto_executed"] = True
         analysis["executed"] = True
         analysis["executed_bets_count"] = len(executed_bets)
+        if executed_bets:
+            self._pending_resolutions[streamer.lower()] = {
+                "pred_id": pred_id,
+                "hero_outcome_id": hero_id,
+                "strategy": strategy,
+                "title": analysis.get("title", ""),
+            }
 
         logger.success(f"🎉 Fleet Cross-Bet Complete in {elapsed_sec}s! Dispatched {len(executed_bets)} bets on {streamer}!")
 
+    def _check_resolved_prediction(self, raw_p: Any, streamer: str):
+        """Updates live win/loss streak when Kick marks a previously-bet prediction RESOLVED."""
+        pending = self._pending_resolutions.get(streamer.lower())
+        if not pending or not isinstance(raw_p, dict):
+            return
+        pred = raw_p.get("prediction") or raw_p.get("data", {}).get("prediction") or raw_p
+        if not isinstance(pred, dict):
+            return
+        if pred.get("id") != pending["pred_id"]:
+            return
+        state = (pred.get("state") or pred.get("status") or "").upper()
+        if state == "RESOLVED" and pred.get("winning_outcome_id"):
+            won = (pred.get("winning_outcome_id") == pending["hero_outcome_id"])
+            self.learning_tracker.record_resolution(streamer, pred["id"], won=won)
+            self._pending_resolutions.pop(streamer.lower(), None)
+            tag = "✅ WON" if won else "❌ LOST"
+            logger.info(f"{tag} [Result] {streamer} '{pending['title']}' [{pending['strategy']}]")
+        elif state == "CANCELLED":
+            self._pending_resolutions.pop(streamer.lower(), None)
+
     async def check_single_streamer(self, streamer: str):
-        """Polls a single streamer for active prediction and fires instant auto-bet."""
+        """Polls a single streamer for active prediction and fires instant auto-bet safely within timer."""
         try:
             raw_p = await asyncio.to_thread(self.fetch_streamer_prediction, streamer)
+            self._check_resolved_prediction(raw_p, streamer)
             pred_obj = self.parse_prediction(raw_p)
             if not pred_obj:
                 return
@@ -817,7 +943,7 @@ class MasterCrossBetEngine:
                     self.first_seen_predictions = {k: v for k, v in list(self.first_seen_predictions.items())[-100:]}
 
             remaining = pred_obj.get("remaining_seconds", 30)
-            if remaining < 2:
+            if remaining < 3:
                 return
 
             duration = pred_obj.get("duration", 60)
@@ -827,22 +953,51 @@ class MasterCrossBetEngine:
 
             voters = analysis.get("total_voters", 0)
             strategy = analysis.get("strategy")
-            late_remaining_trigger = max(12, min(22, int(duration * 0.28)))
-            max_wait_elapsed = 22 if duration <= 90 else 30
 
-            # Wait briefly for real chat votes on standard predictions; fast <8s dispatch handles short 60s preds safely
-            should_fire_now = (
-                strategy in ("controlled_funnel", "statistical_edge", "random_gamble")
-                or (voters >= 15 and strategy in ("consensus_funnel", "contrarian_funnel"))
-                or (elapsed >= max_wait_elapsed)
-                or (remaining <= late_remaining_trigger)
-            )
+            # Timer-first wait ceilings: ALWAYS guarantee >=12s left to fire so short timers are never skipped!
+            if duration <= 35:
+                late_remaining_trigger = max(12, int(duration * 0.40))
+                max_wait_elapsed = 6
+            elif duration <= 75:
+                late_remaining_trigger = max(15, int(duration * 0.30))
+                max_wait_elapsed = 18
+            else:
+                late_remaining_trigger = max(20, min(28, int(duration * 0.25)))
+                max_wait_elapsed = 25
+
+            # Late arrival safeguard (3-6s left): Mains-only if odds >= 1.35x, avoiding locked-out feeder races
+            if remaining < 6:
+                hero_odds = float(analysis.get("hero_odds", 1.0) or 1.0)
+                if hero_odds < 1.35 or strategy == "random_gamble":
+                    self.processed_predictions.add(pred_id)
+                    logger.info(f"⏭️ [LateGuard] Skipping {streamer} ({remaining}s left, odds={hero_odds:.2f}x)")
+                    return
+                analysis["late_mains_only"] = True
+                should_fire_now = True
+            else:
+                should_fire_now = (
+                    (strategy == "controlled_funnel")
+                    or (voters >= 15 and strategy in ("statistical_edge", "consensus_funnel", "contrarian_funnel"))
+                    or (elapsed >= max_wait_elapsed)
+                    or (remaining <= late_remaining_trigger)
+                )
 
             if not should_fire_now:
                 analysis["waiting_for_consensus"] = True
                 analysis["auto_executed"] = False
                 self.active_prediction = analysis
                 return
+
+            # Zero-Leak Guard for pure 50/50 coin flips / dice (random_gamble): skip unless odds >= 2.15x
+            if strategy == "random_gamble":
+                hero_odds = float(analysis.get("hero_odds", 1.0) or 1.0)
+                if hero_odds < 2.15:
+                    self.processed_predictions.add(pred_id)
+                    logger.info(
+                        f"🛡️ [ZeroLeak] Skipping 50/50 {streamer} '{analysis.get('title')}' "
+                        f"(odds={hero_odds:.2f}x < 2.15x; preserving Main & Feeder points)"
+                    )
+                    return
 
             analysis["waiting_for_consensus"] = False
             self.active_prediction = analysis
