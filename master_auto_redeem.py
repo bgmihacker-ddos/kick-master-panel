@@ -49,7 +49,8 @@ class MasterAutoRedeem:
         ]
         self.exclude_keywords = [
             k.lower() for k in self.config.get("exclude_keywords", [
-                "og badge", "vip badge", "highlighted message", "badge"
+                "og badge", "vip badge", "highlighted message", "badge",
+                "select agent", "select an agent"
             ])
         ]
         
