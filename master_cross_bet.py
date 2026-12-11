@@ -697,9 +697,9 @@ class MasterCrossBetEngine:
                 # 50/50 Coin Flip / Dice: strict capital preservation
                 amt = max(10, min(150, int(balance * 0.03)))
             elif surplus_cap is not None and surplus_cap >= 10:
-                # Upper-Money Aggressive Mode: base reward + buffer is 100% locked; push full safe surplus (up to 25k) to hit next tier fast
-                aggressive_cap = max(25000, self.max_hero_bet)
-                amt = max(10, min(surplus_cap, aggressive_cap))
+                # Multi-Shot Upper-Money Mode: split surplus across 2-3 shots (45% of surplus, min 4,000 when available, cap 10,000)
+                # Keeping Hero stake leaner boosts payout odds and avoids losing all surplus on one upset.
+                amt = max(10, min(surplus_cap, 10000, max(4000, int(surplus_cap * 0.45))))
             elif balance < 3000 and strategy in ("controlled_funnel", "statistical_edge", "consensus_funnel", "contrarian_funnel"):
                 # Bootstrap Turbo: accelerate low-balance Mains (<3k) past seed zone
                 amt = max(10, min(balance, 2100, int(balance * 0.70)))
@@ -731,7 +731,7 @@ class MasterCrossBetEngine:
         capture_ratio = total_mains_stake / max(1, total_mains_stake + hero_pool_pts)
         if capture_ratio >= 0.35 or hero_pool_pts < 40000:
             capture_mode = "HIGH_CAPTURE"
-            base_feed_pct, base_feed_cap = 0.65, 6500
+            base_feed_pct, base_feed_cap = 0.75, 8000
         elif capture_ratio >= 0.15 or hero_pool_pts < 120000:
             capture_mode = "MEDIUM_CAPTURE"
             base_feed_pct, base_feed_cap = 0.45, 3500
@@ -740,10 +740,11 @@ class MasterCrossBetEngine:
             base_feed_pct, base_feed_cap = 0.15, 500
 
         late_mains_only = bool(analysis.get("late_mains_only"))
+        feeder_freq_mult = max(0.85, freq_mult)
         est_feeder_pump = 0
         if not late_mains_only and strategy != "random_gamble":
-            eff_pct_est = min(0.80, base_feed_pct * freq_mult)
-            eff_cap_est = int(base_feed_cap * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+            eff_pct_est = min(0.80, base_feed_pct * feeder_freq_mult)
+            eff_cap_est = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
             est_feeder_pump = sum(
                 min(acc.get("actual_pts", 0), eff_cap_est, int(acc.get("actual_pts", 0) * eff_pct_est))
                 for acc in other_accs if acc.get("actual_pts", 0) >= 10
@@ -875,8 +876,8 @@ class MasterCrossBetEngine:
                     out_id = hero_id if pick_hero_side else feeder_id
                     out_title = hero_title if pick_hero_side else feeder_title
                     role = "ARBITRAGE_HEDGE" if pick_hero_side else "ODDS_PUMP"
-                    eff_pct = min(0.80, base_feed_pct * freq_mult)
-                    eff_cap = int(base_feed_cap * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                    eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
+                    eff_cap = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
                     amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
                 elif strategy == "random_gamble":
                     pick_hero_side = (idx % 2 == 0)
@@ -886,17 +887,17 @@ class MasterCrossBetEngine:
                     amt = max(10, min(250, int(balance * 0.15)))
                 elif strategy in ("consensus_funnel", "contrarian_funnel"):
                     out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
-                    eff_pct = min(0.80, base_feed_pct * freq_mult)
-                    eff_cap = int(max(self.max_feeder_bet, base_feed_cap) * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                    eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
+                    eff_cap = int(max(self.max_feeder_bet, base_feed_cap) * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
                     amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
                 else:
                     if total_mains_stake >= 3000:
-                        pick_hero_side = (idx % 10 == 0)
-                        eff_pct = min(0.80, base_feed_pct * freq_mult)
-                        eff_cap = int(base_feed_cap * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                        pick_hero_side = (idx % 20 == 0) if capture_ratio >= 0.45 else (idx % 10 == 0)
+                        eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
+                        eff_cap = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
                     else:
                         pick_hero_side = (idx % 4 == 0)
-                        eff_pct = 0.30 * freq_mult
+                        eff_pct = 0.30 * feeder_freq_mult
                         eff_cap = 1500
                     out_id = hero_id if pick_hero_side else feeder_id
                     out_title = hero_title if pick_hero_side else feeder_title
