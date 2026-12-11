@@ -45,7 +45,7 @@ class MasterCrossBetEngine:
         self.max_feeder_bet = int(self.config.get("max_feeder_bet", 5000))
         self.min_consensus_pct = float(self.config.get("min_consensus_pct", 55.0))
         self.target_streamers = self.config.get("streamers", [
-            "soulaman", "xyroplayzz", "hydraflick", "s8ul_sid", "klurge",
+            "soulaman", "hydraflick", "s8ul_sid", "klurge",
             "harshkhelraay", "soulzeref", "nonstopgaming", "pinkcess", "binks69",
             "sikhwarrior", "sherlock", "8bit_goldy", "mortal", "soymamazon",
             "zyrorewards", "levo", "barisg"
@@ -172,7 +172,8 @@ class MasterCrossBetEngine:
 
         total_voters = sum((o.get("vote_count", 0) or o.get("voters_count", 0) or 0) for o in outcomes)
         total_points = sum((o.get("total_vote_amount", 0) or 0) for o in outcomes)
-        is_controlled = (streamer_lower == "xyroplayzz")
+        controlled_set = {s.lower() for s in self.config.get("controlled_streamers", [])}
+        is_controlled = (streamer_lower in controlled_set)
 
         if is_controlled:
             out_0, out_1 = outcomes[0], outcomes[1]

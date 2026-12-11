@@ -31,7 +31,7 @@ class PanelServer:
         self.workers = workers or []
         self.cross_bet_engine = cross_bet_engine
         self.auto_redeem_engine = auto_redeem_engine
-        self.target_streamers = target_streamers or ["soulaman", "xyroplayzz"]
+        self.target_streamers = target_streamers or ["soulaman", "binks69"]
         self.app = web.Application()
         self.runner: Optional[web.AppRunner] = None
         self._setup_routes()
