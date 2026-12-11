@@ -240,6 +240,27 @@
       "api_url": "https://miner-8.onrender.com",
       "readonly": false,
       "enabled": true
+    },
+    {
+      "id": "miner-9",
+      "name": "Miner 9 (Singapore-2)",
+      "api_url": "https://miner-9.onrender.com",
+      "readonly": false,
+      "enabled": true
+    },
+    {
+      "id": "miner-10",
+      "name": "Miner 10 (Virginia-2)",
+      "api_url": "https://miner-10.onrender.com",
+      "readonly": false,
+      "enabled": true
+    },
+    {
+      "id": "miner-11",
+      "name": "Miner 11 (Ohio-2)",
+      "api_url": "https://miner-11.onrender.com",
+      "readonly": false,
+      "enabled": true
     }
   ],
   "Telegram": {
