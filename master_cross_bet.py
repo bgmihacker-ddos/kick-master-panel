@@ -35,14 +35,14 @@ _SEEDED_STREAMER_PRIORS: Dict[str, Dict[str, Any]] = {
 }
 
 _REWARD_MILESTONES: Dict[str, List[int]] = {
-    "harshkhelraay": [80000],     # 1K VALORANT POINTS — hard lock until redeemed
-    "hydraflick": [70000],        # 1000 Valorant Points — hard lock until redeemed
-    "s8ul_sid": [90000],          # 500 gpay — hard lock until redeemed
-    "nonstopgaming": [155111],    # 250 REEDEM CODE — hard lock until redeemed
+    "harshkhelraay": [80000, 120000],     # Lock 82k floor -> farm surplus to 120k (2k VP), hard-lock >=120k
+    "hydraflick": [70000],                # 1000 Valorant Points — hard-lock >=70k
+    "s8ul_sid": [90000, 180000],          # Lock 92.25k floor -> farm surplus to 180k (1000 gpay), hard-lock >=180k
+    "nonstopgaming": [155111, 180333, 300000],
     "sikhwarrior": [50000],
-    "soulzeref": [100000],        # Valorant Points Redeem — hard lock until redeemed
+    "soulzeref": [100000],                # Valorant Points Redeem — hard-lock >=100k
     "pinkcess": [250000],
-    "binks69": [500000],          # VP — hard lock until redeemed
+    "binks69": [500000],                  # VP — hard-lock >=500k
 }
 
 
@@ -54,13 +54,22 @@ def _next_reward_target(streamer: str, balance: int) -> Optional[int]:
 
 
 def _reward_lock_surplus(streamer: str, balance: int) -> Optional[int]:
-    """Hard-lock any Main once it reaches an unlocked priority reward milestone (0 bet until manually redeemed)."""
+    """Protect unlocked priority milestones:
+    - At or above the top milestone: hard-lock (0 bet) until redeemed.
+    - Above an intermediate milestone (e.g. 80k on Harsh toward 120k): protect milestone + 2.5% buffer (min 2,000, e.g. 82,000),
+      allowing ONLY the live surplus above that floor to be bet so you never risk dropping back below the unlocked reward.
+    """
     milestones = sorted(_REWARD_MILESTONES.get(streamer.lower(), []))
     if not milestones:
         return None
-    if balance >= milestones[0]:
+    if balance < milestones[0]:
+        return None
+    if balance >= milestones[-1]:
         return 0
-    return None
+    unlocked = [m for m in milestones if balance >= m]
+    base_unlocked = unlocked[-1]
+    safe_floor = base_unlocked + max(2000, int(base_unlocked * 0.025))
+    return max(0, balance - safe_floor)
 
 
 # Tiered Main weights by (strategy, rank_bucket): rank 0=#1 Lead, 1=#2-#3 Runners-up, 2=#4-#8 Support
@@ -616,6 +625,9 @@ class MasterCrossBetEngine:
                     if live_pts is not None:
                         h_obj["actual_pts"] = live_pts
                         h_obj["points"] = live_pts
+                        h_obj["_live_verified"] = True
+                    else:
+                        h_obj["_live_verified"] = False
 
                 await asyncio.gather(*[_refresh_main(h) for h in near_mains], return_exceptions=True)
 
@@ -640,9 +652,14 @@ class MasterCrossBetEngine:
             if bal < 10:
                 continue
             surplus = _reward_lock_surplus(streamer, bal)
-            if surplus is not None and surplus < 10:
-                locked_mains.append((h["alias"], bal))
-                continue
+            if surplus is not None:
+                if min_milestone > 0 and h.get("_live_verified") is False:
+                    # Never bet surplus off a stale worker cache if live Kick check failed
+                    locked_mains.append((h["alias"], bal))
+                    continue
+                if surplus < 10:
+                    locked_mains.append((h["alias"], bal))
+                    continue
             eligible_mains.append((h, surplus))
 
         if locked_mains:
