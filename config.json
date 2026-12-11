@@ -140,7 +140,12 @@
       "mic",
       "monitor",
       "pc",
-      "iem",
+      "iem"
+    ],
+    "exclude_keywords": [
+      "og badge",
+      "vip badge",
+      "highlighted message",
       "badge"
     ],
     "hero_alias": "4 valo 01",

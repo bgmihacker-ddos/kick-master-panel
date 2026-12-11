@@ -41,10 +41,15 @@ class MasterAutoRedeem:
         self.target_streamer = self.config.get("target_streamer", "soulaman")
         self.target_keywords = [
             k.lower() for k in self.config.get("target_keywords", [
-                "badge", "jersey", "vp", "valorant", "gift", "card",
+                "jersey", "vp", "valorant", "gift", "card",
                 "steam", "upi", "gpay", "uc", "bgmi", "code", "redeem", "reedem",
                 "in game", "robux", "epin", "mouse", "keyboard", "earphone",
                 "headset", "iem", "pc"
+            ])
+        ]
+        self.exclude_keywords = [
+            k.lower() for k in self.config.get("exclude_keywords", [
+                "og badge", "vip badge", "highlighted message", "badge"
             ])
         ]
         
@@ -189,6 +194,8 @@ class MasterAutoRedeem:
         title = (reward.get("title") or "").lower()
         desc = (reward.get("description") or "").lower()
         text = f"{title} {desc}"
+        if any(ex in text for ex in self.exclude_keywords):
+            return False
         return any(k in text for k in self.target_keywords)
 
     def execute_redeem(
