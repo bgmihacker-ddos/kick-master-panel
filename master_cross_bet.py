@@ -608,28 +608,49 @@ class MasterCrossBetEngine:
         other_accs = [a for a in all_accounts if a["alias"] not in hero_aliases_set]
         executed_bets = []
 
-        # Refresh live Kick balance for Mains near/above milestone so stale worker cache never leaks past RewardLockShield
+        # Refresh live Kick prediction pools + live Hero Kick balances simultaneously so odds & RewardLockShield use real-time data
         milestones = sorted(_REWARD_MILESTONES.get(streamer.lower(), []))
         min_milestone = milestones[0] if milestones else 0
+        live_pred_task = asyncio.to_thread(self.fetch_streamer_prediction, streamer)
+
+        near_mains = []
         if min_milestone > 0 and hero_accs:
             near_threshold = int(min_milestone * 0.65)
             near_mains = [h for h in hero_accs if h.get("actual_pts", 0) >= near_threshold]
-            if near_mains:
-                async def _refresh_main(h_obj: Dict[str, Any]):
-                    tok = self.hero_accounts_map.get(h_obj["alias"], {}).get("token")
-                    if not tok and h_obj["alias"] == self.hero_alias:
-                        tok = self.hero_token
-                    if not tok:
-                        return
-                    live_pts = await asyncio.to_thread(self.fetch_live_account_points, streamer, tok)
-                    if live_pts is not None:
-                        h_obj["actual_pts"] = live_pts
-                        h_obj["points"] = live_pts
-                        h_obj["_live_verified"] = True
-                    else:
-                        h_obj["_live_verified"] = False
 
-                await asyncio.gather(*[_refresh_main(h) for h in near_mains], return_exceptions=True)
+        async def _refresh_main(h_obj: Dict[str, Any]):
+            tok = self.hero_accounts_map.get(h_obj["alias"], {}).get("token")
+            if not tok and h_obj["alias"] == self.hero_alias:
+                tok = self.hero_token
+            if not tok:
+                return
+            live_pts = await asyncio.to_thread(self.fetch_live_account_points, streamer, tok)
+            if live_pts is not None:
+                h_obj["actual_pts"] = live_pts
+                h_obj["points"] = live_pts
+                h_obj["_live_verified"] = True
+            else:
+                h_obj["_live_verified"] = False
+
+        refresh_results = await asyncio.gather(
+            live_pred_task,
+            *[_refresh_main(h) for h in near_mains],
+            return_exceptions=True,
+        )
+        fresh_raw_pred = refresh_results[0] if refresh_results and not isinstance(refresh_results[0], Exception) else None
+        if isinstance(fresh_raw_pred, dict):
+            fresh_pred_obj = self.parse_prediction(fresh_raw_pred)
+            if fresh_pred_obj:
+                for out_item in fresh_pred_obj.get("outcomes", []):
+                    oid = out_item.get("id")
+                    o_pts = int(out_item.get("total_vote_amount", 0) or 0)
+                    if oid == hero_id:
+                        analysis["hero_pool_pts"] = o_pts
+                    elif oid == feeder_id:
+                        analysis["feeder_pool_pts"] = o_pts
+                tot_live_p = sum(int(o.get("total_vote_amount", 0) or 0) for o in fresh_pred_obj.get("outcomes", []))
+                if tot_live_p > 0 and analysis.get("hero_pool_pts", 0) > 0:
+                    analysis["hero_odds"] = round(tot_live_p / analysis["hero_pool_pts"], 4)
 
         # Sort Hero accounts by actual points descending: Tier #1 gets highest weight to hit redemptions fast!
         hero_accs = sorted(hero_accs, key=lambda a: a.get("actual_pts", 0), reverse=True)
@@ -725,9 +746,10 @@ class MasterCrossBetEngine:
             main_meta[h_alias] = {"worker": w, "amount": amt, "rank": rank_idx + 1}
             total_mains_stake += amt
 
-        # Estimate Pool Capture & Projected Odds Guard BEFORE committing large Main stakes
+        # Estimate Pool Capture & Projected Odds Guard BEFORE committing large Main stakes (exact per-side split math)
         hero_pool_pts = int(analysis.get("hero_pool_pts", 0) or 0)
         feeder_pool_pts = int(analysis.get("feeder_pool_pts", 0) or 0)
+        live_hero_odds = float(analysis.get("hero_odds", 2.0) or 2.0)
         capture_ratio = total_mains_stake / max(1, total_mains_stake + hero_pool_pts)
         if capture_ratio >= 0.35 or hero_pool_pts < 40000:
             capture_mode = "HIGH_CAPTURE"
@@ -741,23 +763,71 @@ class MasterCrossBetEngine:
 
         late_mains_only = bool(analysis.get("late_mains_only"))
         feeder_freq_mult = max(0.85, freq_mult)
-        est_feeder_pump = 0
-        if not late_mains_only and strategy != "random_gamble":
-            eff_pct_est = min(0.80, base_feed_pct * feeder_freq_mult)
-            eff_cap_est = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
-            est_feeder_pump = sum(
-                min(acc.get("actual_pts", 0), eff_cap_est, int(acc.get("actual_pts", 0) * eff_pct_est))
-                for acc in other_accs if acc.get("actual_pts", 0) >= 10
-            )
 
-        total_est_pool = hero_pool_pts + total_mains_stake + feeder_pool_pts + est_feeder_pump
-        projected_odds = (total_est_pool / max(1, hero_pool_pts + total_mains_stake)) if total_est_pool > 0 else float(analysis.get("hero_odds", 2.0) or 2.0)
+        def _plan_feeder_orders(mains_stake_val: int, cap_ratio_val: float):
+            orders = []
+            hero_pump = 0
+            opp_pump = 0
+            if late_mains_only:
+                return orders, hero_pump, opp_pump
+            for idx, acc in enumerate(other_accs):
+                balance = acc.get("actual_pts", 0)
+                alias = acc["alias"]
+                if balance < 10:
+                    continue
+                if strategy == "controlled_funnel":
+                    out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
+                    amt = max(10, min(self.max_feeder_bet, int(balance * self.feeder_bet_pct)))
+                elif strategy == "statistical_edge":
+                    pick_hero_side = (idx % 10 == 0)
+                    out_id = hero_id if pick_hero_side else feeder_id
+                    out_title = hero_title if pick_hero_side else feeder_title
+                    role = "ARBITRAGE_HEDGE" if pick_hero_side else "ODDS_PUMP"
+                    eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
+                    eff_cap = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                    amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
+                elif strategy == "random_gamble":
+                    pick_hero_side = (idx % 2 == 0)
+                    out_id = hero_id if pick_hero_side else feeder_id
+                    out_title = hero_title if pick_hero_side else feeder_title
+                    role = "COINFLIP_HEDGE_HERO" if pick_hero_side else "COINFLIP_HEDGE_FEEDER"
+                    amt = max(10, min(250, int(balance * 0.15)))
+                elif strategy in ("consensus_funnel", "contrarian_funnel"):
+                    out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
+                    eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
+                    eff_cap = int(max(self.max_feeder_bet, base_feed_cap) * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                    amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
+                else:
+                    if mains_stake_val >= 3000:
+                        pick_hero_side = (idx % 20 == 0) if cap_ratio_val >= 0.45 else (idx % 10 == 0)
+                        eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
+                        eff_cap = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                    else:
+                        pick_hero_side = (idx % 4 == 0)
+                        eff_pct = 0.30 * feeder_freq_mult
+                        eff_cap = 1500
+                    out_id = hero_id if pick_hero_side else feeder_id
+                    out_title = hero_title if pick_hero_side else feeder_title
+                    role = "ARBITRAGE_HEDGE" if pick_hero_side else "LIQUIDITY_DONOR"
+                    amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
+
+                if out_id == hero_id:
+                    hero_pump += amt
+                else:
+                    opp_pump += amt
+                orders.append((acc, out_id, out_title, role, amt))
+            return orders, hero_pump, opp_pump
+
+        planned_feeders, est_hero_feed, est_opp_feed = _plan_feeder_orders(total_mains_stake, capture_ratio)
+        hero_den = max(1, hero_pool_pts + total_mains_stake + est_hero_feed)
+        total_est_pool = hero_den + feeder_pool_pts + est_opp_feed
+        projected_odds = (total_est_pool / hero_den) if total_est_pool > 0 else live_hero_odds
 
         low_odds_guard = False
         min_ev_odds = 1.22 if strategy == "statistical_edge" else (1.30 if strategy in ("consensus_funnel", "contrarian_funnel", "balanced_arbitrage") else 1.0)
         if hero_pool_pts > 0 and projected_odds < min_ev_odds and total_mains_stake > 0:
-            feeder_total = feeder_pool_pts + est_feeder_pump
-            max_ev_mains = int(feeder_total / max(0.05, min_ev_odds - 1.0)) - hero_pool_pts
+            feeder_total = feeder_pool_pts + est_opp_feed
+            max_ev_mains = int(feeder_total / max(0.05, min_ev_odds - 1.0)) - (hero_pool_pts + est_hero_feed)
             if max_ev_mains >= 500 and total_mains_stake > max_ev_mains:
                 scale = max_ev_mains / total_mains_stake
                 total_mains_stake = 0
@@ -766,9 +836,11 @@ class MasterCrossBetEngine:
                         it["amount"] = max(10, int(it["amount"] * scale))
                         main_meta[it["alias"]]["amount"] = it["amount"]
                         total_mains_stake += it["amount"]
-                total_est_pool = hero_pool_pts + total_mains_stake + feeder_total
-                projected_odds = total_est_pool / max(1, hero_pool_pts + total_mains_stake)
                 capture_ratio = total_mains_stake / max(1, total_mains_stake + hero_pool_pts)
+                planned_feeders, est_hero_feed, est_opp_feed = _plan_feeder_orders(total_mains_stake, capture_ratio)
+                hero_den = max(1, hero_pool_pts + total_mains_stake + est_hero_feed)
+                total_est_pool = hero_den + feeder_pool_pts + est_opp_feed
+                projected_odds = total_est_pool / hero_den
                 logger.info(
                     f"⚖️ [EVTrim] {streamer} trimmed Mains to {total_mains_stake:,} pts to hold projected_odds={projected_odds:.2f}x >= {min_ev_odds:.2f}x"
                 )
@@ -855,55 +927,15 @@ class MasterCrossBetEngine:
         # 2. Smart Pool-Capture Feeder Sizing + Frequency Adaptive Pacing
         logger.info(
             f"🎯 [PoolCapture] {streamer}: mode={capture_mode} (mains={total_mains_stake:,} vs public_hero={hero_pool_pts:,}, "
-            f"share={capture_ratio*100:.1f}%, proj_odds={projected_odds:.2f}x, freq={freq_tier} x{freq_mult})"
+            f"share={capture_ratio*100:.1f}%, live_odds={live_hero_odds:.2f}x, est_post={projected_odds:.2f}x, freq={freq_tier} x{freq_mult})"
         )
 
         worker_batches: Dict[Any, List[Dict[str, Any]]] = {}
         feeder_meta: Dict[str, Dict[str, Any]] = {}
 
         if not late_mains_only and not low_odds_guard:
-            for idx, acc in enumerate(other_accs):
-                balance = acc.get("actual_pts", 0)
+            for acc, out_id, out_title, role, amt in planned_feeders:
                 alias = acc["alias"]
-                if balance < 10:
-                    continue
-
-                if strategy == "controlled_funnel":
-                    out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
-                    amt = max(10, min(self.max_feeder_bet, int(balance * self.feeder_bet_pct)))
-                elif strategy == "statistical_edge":
-                    pick_hero_side = (idx % 10 == 0)
-                    out_id = hero_id if pick_hero_side else feeder_id
-                    out_title = hero_title if pick_hero_side else feeder_title
-                    role = "ARBITRAGE_HEDGE" if pick_hero_side else "ODDS_PUMP"
-                    eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
-                    eff_cap = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
-                    amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
-                elif strategy == "random_gamble":
-                    pick_hero_side = (idx % 2 == 0)
-                    out_id = hero_id if pick_hero_side else feeder_id
-                    out_title = hero_title if pick_hero_side else feeder_title
-                    role = "COINFLIP_HEDGE_HERO" if pick_hero_side else "COINFLIP_HEDGE_FEEDER"
-                    amt = max(10, min(250, int(balance * 0.15)))
-                elif strategy in ("consensus_funnel", "contrarian_funnel"):
-                    out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
-                    eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
-                    eff_cap = int(max(self.max_feeder_bet, base_feed_cap) * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
-                    amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
-                else:
-                    if total_mains_stake >= 3000:
-                        pick_hero_side = (idx % 20 == 0) if capture_ratio >= 0.45 else (idx % 10 == 0)
-                        eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
-                        eff_cap = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
-                    else:
-                        pick_hero_side = (idx % 4 == 0)
-                        eff_pct = 0.30 * feeder_freq_mult
-                        eff_cap = 1500
-                    out_id = hero_id if pick_hero_side else feeder_id
-                    out_title = hero_title if pick_hero_side else feeder_title
-                    role = "ARBITRAGE_HEDGE" if pick_hero_side else "LIQUIDITY_DONOR"
-                    amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
-
                 w = acc["worker"]
                 worker_batches.setdefault(w, []).append({
                     "alias": alias,
@@ -942,6 +974,29 @@ class MasterCrossBetEngine:
                 executed_bets.extend(res_list)
         elapsed_sec = round(time.time() - t_start, 2)
 
+        # Fetch REAL-TIME post-bet Kick odds & pool totals right after dispatch (never rely solely on assumptions)
+        actual_hero_pool = hero_pool_pts + total_mains_stake + est_hero_feed
+        actual_opp_pool = feeder_pool_pts + est_opp_feed
+        actual_hero_odds = round(projected_odds, 2)
+        try:
+            post_raw = await asyncio.to_thread(self.fetch_streamer_prediction, streamer)
+            post_pred = (post_raw.get("prediction") or post_raw.get("data", {}).get("prediction") or post_raw) if isinstance(post_raw, dict) else None
+            if isinstance(post_pred, dict) and post_pred.get("id") == pred_id:
+                p_outs = post_pred.get("outcomes") or []
+                h_real = next((int(o.get("total_vote_amount", 0) or 0) for o in p_outs if o.get("id") == hero_id), None)
+                f_real = next((int(o.get("total_vote_amount", 0) or 0) for o in p_outs if o.get("id") == feeder_id), None)
+                tot_real = sum(int(o.get("total_vote_amount", 0) or 0) for o in p_outs)
+                if h_real is not None and f_real is not None and h_real > 0 and tot_real > 0:
+                    actual_hero_pool = h_real
+                    actual_opp_pool = f_real
+                    actual_hero_odds = round(tot_real / h_real, 2)
+                    analysis["hero_pool_pts"] = h_real
+                    analysis["feeder_pool_pts"] = f_real
+                    analysis["hero_odds"] = actual_hero_odds
+                    analysis["total_points"] = tot_real
+        except Exception:
+            pass
+
         # Record in history
         history_record = {
             "prediction_id": pred_id,
@@ -952,6 +1007,9 @@ class MasterCrossBetEngine:
             "freq_multiplier": freq_mult,
             "capture_mode": capture_mode,
             "capture_share_pct": round(capture_ratio * 100.0, 1),
+            "actual_odds": actual_hero_odds,
+            "actual_hero_pool": actual_hero_pool,
+            "actual_feeder_pool": actual_opp_pool,
             "timestamp": datetime.now().strftime("%H:%M:%S"),
             "total_bets": len(executed_bets),
             "total_points": sum(b["amount"] for b in executed_bets),
@@ -972,7 +1030,10 @@ class MasterCrossBetEngine:
                 "title": analysis.get("title", ""),
             }
 
-        logger.success(f"🎉 Fleet Cross-Bet Complete in {elapsed_sec}s! Dispatched {len(executed_bets)} bets on {streamer}!")
+        logger.success(
+            f"🎉 Fleet Cross-Bet Complete in {elapsed_sec}s! Dispatched {len(executed_bets)} bets on {streamer} | "
+            f"Real Kick Odds: {actual_hero_odds:.2f}x (Hero={actual_hero_pool:,} vs Opp={actual_opp_pool:,})"
+        )
 
     def _check_resolved_prediction(self, raw_p: Any, streamer: str):
         """Updates live win/loss streak when Kick marks a previously-bet prediction RESOLVED."""
@@ -985,6 +1046,15 @@ class MasterCrossBetEngine:
         if pred.get("id") != pending["pred_id"]:
             return
         state = (pred.get("state") or pred.get("status") or "").upper()
+        if state in ("ACTIVE", "LOCKED") and self.active_prediction and self.active_prediction.get("prediction_id") == pending["pred_id"]:
+            p_outs = pred.get("outcomes") or []
+            h_real = next((int(o.get("total_vote_amount", 0) or 0) for o in p_outs if o.get("id") == pending["hero_outcome_id"]), None)
+            tot_real = sum(int(o.get("total_vote_amount", 0) or 0) for o in p_outs)
+            if h_real and tot_real:
+                self.active_prediction["hero_pool_pts"] = h_real
+                self.active_prediction["feeder_pool_pts"] = max(0, tot_real - h_real)
+                self.active_prediction["total_points"] = tot_real
+                self.active_prediction["hero_odds"] = round(tot_real / h_real, 2)
         if state == "RESOLVED" and pred.get("winning_outcome_id"):
             won = (pred.get("winning_outcome_id") == pending["hero_outcome_id"])
             self.learning_tracker.record_resolution(streamer, pred["id"], won=won)
