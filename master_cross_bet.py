@@ -443,7 +443,7 @@ class MasterCrossBetEngine:
         pts_share = (pts_0 / total_points * 100.0) if total_points > 0 else 50.0
 
         min_cons = min(self.min_consensus_pct, 54.0)
-        if (consensus_pct >= min_cons and total_voters >= 6) or (total_points >= 10000 and pts_share >= 60.0 and total_voters >= 4):
+        if (consensus_pct >= min_cons and total_voters >= 6) or (consensus_pct >= 60.0 and total_voters >= 4) or (total_points >= 10000 and pts_share >= 60.0 and total_voters >= 4):
             return outcome_0, outcome_1, "consensus_funnel", max(consensus_pct, pts_share if total_voters < 6 else consensus_pct)
         return outcome_0, outcome_1, "balanced_arbitrage", consensus_pct
 
@@ -696,6 +696,10 @@ class MasterCrossBetEngine:
             if strategy == "random_gamble":
                 # 50/50 Coin Flip / Dice: strict capital preservation
                 amt = max(10, min(150, int(balance * 0.03)))
+            elif surplus_cap is not None and surplus_cap >= 10:
+                # Upper-Money Aggressive Mode: base reward + buffer is 100% locked; push full safe surplus (up to 25k) to hit next tier fast
+                aggressive_cap = max(25000, self.max_hero_bet)
+                amt = max(10, min(surplus_cap, aggressive_cap))
             elif balance < 3000 and strategy in ("controlled_funnel", "statistical_edge", "consensus_funnel", "contrarian_funnel"):
                 # Bootstrap Turbo: accelerate low-balance Mains (<3k) past seed zone
                 amt = max(10, min(balance, 2100, int(balance * 0.70)))
@@ -751,17 +755,34 @@ class MasterCrossBetEngine:
         low_odds_guard = False
         min_ev_odds = 1.22 if strategy == "statistical_edge" else (1.30 if strategy in ("consensus_funnel", "contrarian_funnel", "balanced_arbitrage") else 1.0)
         if hero_pool_pts > 0 and projected_odds < min_ev_odds and total_mains_stake > 0:
-            low_odds_guard = True
-            total_mains_stake = 0
-            for w, items in main_batches.items():
-                for it in items:
-                    it["amount"] = min(it["amount"], 100)
-                    main_meta[it["alias"]]["amount"] = it["amount"]
-                    total_mains_stake += it["amount"]
-            logger.warning(
-                f"🛑 [LowOddsGuard] {streamer} '{analysis.get('title')}' projected_odds={projected_odds:.2f}x < {min_ev_odds:.2f}x "
-                f"— capping Mains <= 100 pts to prevent -EV bleed!"
-            )
+            feeder_total = feeder_pool_pts + est_feeder_pump
+            max_ev_mains = int(feeder_total / max(0.05, min_ev_odds - 1.0)) - hero_pool_pts
+            if max_ev_mains >= 500 and total_mains_stake > max_ev_mains:
+                scale = max_ev_mains / total_mains_stake
+                total_mains_stake = 0
+                for w, items in main_batches.items():
+                    for it in items:
+                        it["amount"] = max(10, int(it["amount"] * scale))
+                        main_meta[it["alias"]]["amount"] = it["amount"]
+                        total_mains_stake += it["amount"]
+                total_est_pool = hero_pool_pts + total_mains_stake + feeder_total
+                projected_odds = total_est_pool / max(1, hero_pool_pts + total_mains_stake)
+                capture_ratio = total_mains_stake / max(1, total_mains_stake + hero_pool_pts)
+                logger.info(
+                    f"⚖️ [EVTrim] {streamer} trimmed Mains to {total_mains_stake:,} pts to hold projected_odds={projected_odds:.2f}x >= {min_ev_odds:.2f}x"
+                )
+            else:
+                low_odds_guard = True
+                total_mains_stake = 0
+                for w, items in main_batches.items():
+                    for it in items:
+                        it["amount"] = min(it["amount"], 100)
+                        main_meta[it["alias"]]["amount"] = it["amount"]
+                        total_mains_stake += it["amount"]
+                logger.warning(
+                    f"🛑 [LowOddsGuard] {streamer} '{analysis.get('title')}' projected_odds={projected_odds:.2f}x < {min_ev_odds:.2f}x "
+                    f"— capping Mains <= 100 pts to prevent -EV bleed!"
+                )
 
         # 1. Dispatch Tiered Main Collectors (First 8 Accounts)
         async def dispatch_main_collectors() -> List[Dict[str, Any]]:
@@ -869,11 +890,18 @@ class MasterCrossBetEngine:
                     eff_cap = int(max(self.max_feeder_bet, base_feed_cap) * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
                     amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
                 else:
-                    pick_hero_side = (idx % 4 == 0)
+                    if total_mains_stake >= 3000:
+                        pick_hero_side = (idx % 10 == 0)
+                        eff_pct = min(0.80, base_feed_pct * freq_mult)
+                        eff_cap = int(base_feed_cap * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                    else:
+                        pick_hero_side = (idx % 4 == 0)
+                        eff_pct = 0.30 * freq_mult
+                        eff_cap = 1500
                     out_id = hero_id if pick_hero_side else feeder_id
                     out_title = hero_title if pick_hero_side else feeder_title
                     role = "ARBITRAGE_HEDGE" if pick_hero_side else "LIQUIDITY_DONOR"
-                    amt = max(10, min(balance, 1500, int(balance * 0.30 * freq_mult)))
+                    amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
 
                 w = acc["worker"]
                 worker_batches.setdefault(w, []).append({
