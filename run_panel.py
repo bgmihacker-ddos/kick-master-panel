@@ -95,7 +95,7 @@ async def main():
     config = load_config()
     master_cfg = config.get("MasterPanel", {})
     workers_cfg = config.get("Workers", [])
-    target_streamers = config.get("TargetStreamers", ["soulaman", "binks69"])
+    target_streamers = config.get("TargetStreamers", ["harshkhelraay", "binks69"])
     cross_bet_cfg = config.get("CrossBet", {
         "enabled": True,
         "hero_alias": "4 valo 01",

@@ -38,7 +38,7 @@ class MasterAutoRedeem:
         self.enabled = self.config.get("enabled", True)
         self.auto_redeem_enabled = bool(self.config.get("auto_redeem_enabled", False))
         self.min_reward_cost = int(self.config.get("min_reward_cost", 10000))
-        self.target_streamer = self.config.get("target_streamer", "soulaman")
+        self.target_streamer = self.config.get("target_streamer", "harshkhelraay")
         self.target_keywords = [
             k.lower() for k in self.config.get("target_keywords", [
                 "jersey", "vp", "valorant", "gift", "card",

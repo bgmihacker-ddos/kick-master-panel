@@ -31,7 +31,7 @@ class PanelServer:
         self.workers = workers or []
         self.cross_bet_engine = cross_bet_engine
         self.auto_redeem_engine = auto_redeem_engine
-        self.target_streamers = target_streamers or ["soulaman", "binks69"]
+        self.target_streamers = target_streamers or ["harshkhelraay", "binks69"]
         self.app = web.Application()
         self.runner: Optional[web.AppRunner] = None
         self._setup_routes()
@@ -92,7 +92,7 @@ class PanelServer:
         auto_redeem_info = {
             "enabled": self.auto_redeem_engine.enabled if self.auto_redeem_engine else False,
             "notify_only": (not self.auto_redeem_engine.auto_redeem_enabled) if self.auto_redeem_engine else True,
-            "target_streamer": self.auto_redeem_engine.target_streamer if self.auto_redeem_engine else "soulaman",
+            "target_streamer": self.auto_redeem_engine.target_streamer if self.auto_redeem_engine else "harshkhelraay",
             "history": self.auto_redeem_engine.redemption_history if self.auto_redeem_engine else [],
             "available_rewards": self.auto_redeem_engine.available_rewards if self.auto_redeem_engine else []
         }

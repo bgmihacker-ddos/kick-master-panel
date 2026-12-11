@@ -236,10 +236,8 @@ class MasterCrossBetEngine:
         self.max_feeder_bet = int(self.config.get("max_feeder_bet", 5000))
         self.min_consensus_pct = float(self.config.get("min_consensus_pct", 55.0))
         self.target_streamers = self.config.get("streamers", [
-            "soulaman", "hydraflick", "s8ul_sid", "klurge",
-            "harshkhelraay", "soulzeref", "nonstopgaming", "pinkcess", "binks69",
-            "sikhwarrior", "sherlock", "8bit_goldy", "mortal", "soymamazon",
-            "zyrorewards", "levo", "barisg"
+            "harshkhelraay", "s8ul_sid", "hydraflick", "nonstopgaming",
+            "sikhwarrior", "soulzeref", "sherlock", "pinkcess", "binks69"
         ])
 
         self.processed_predictions = set()
