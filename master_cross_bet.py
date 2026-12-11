@@ -34,6 +34,25 @@ _SEEDED_STREAMER_PRIORS: Dict[str, Dict[str, Any]] = {
     "s8ul_sid": {"seeded_preds": 5, "win_rate": 0.400},
 }
 
+_REWARD_MILESTONES: Dict[str, List[int]] = {
+    "harshkhelraay": [80000, 120000],
+    "hydraflick": [30000, 70000],
+    "s8ul_sid": [90000, 180000],
+    "nonstopgaming": [155111, 180333, 300000],
+    "sikhwarrior": [50000],
+    "soulzeref": [100000],
+    "pinkcess": [250000],
+    "binks69": [500000],
+}
+
+
+def _next_reward_target(streamer: str, balance: int) -> Optional[int]:
+    for m in sorted(_REWARD_MILESTONES.get(streamer.lower(), [])):
+        if balance < m:
+            return m
+    return None
+
+
 # Tiered Main weights by (strategy, rank_bucket): rank 0=#1 Lead, 1=#2-#3 Runners-up, 2=#4-#8 Support
 # Values: (vp_pct, vp_cap, std_pct, std_cap)
 _MAIN_TIER_PARAMS: Dict[str, Dict[int, tuple]] = {
@@ -442,6 +461,11 @@ class MasterCrossBetEngine:
         else:
             hero_outcome, feeder_outcome, strategy, consensus_pct = self._resolve_standard_prediction(outcomes, total_voters, total_points)
 
+        # Contrarian fade on soulzeref when chat consensus (54-75%) historically misfires (33% WR)
+        if streamer_lower == "soulzeref" and strategy == "consensus_funnel" and consensus_pct <= 75.0:
+            hero_outcome, feeder_outcome = feeder_outcome, hero_outcome
+            strategy = "contrarian_funnel"
+
         odds_0 = float(hero_outcome.get("return_rate", 0) or hero_outcome.get("multiplier", 0) or 1.0)
         odds_1 = float(feeder_outcome.get("return_rate", 0) or feeder_outcome.get("multiplier", 0) or 1.0)
         hero_pool_pts = int(hero_outcome.get("total_vote_amount", 0) or 0)
@@ -523,6 +547,14 @@ class MasterCrossBetEngine:
 
         # Precompute Tiered Main amounts so Smart Feeder Scaling knows exact Mains stake & pool capture share!
         eligible_mains = [h for h in hero_accs if h.get("actual_pts", 0) >= 10]
+        solo_finish_target = None
+        if eligible_mains and strategy != "random_gamble":
+            lead_bal = eligible_mains[0].get("actual_pts", 0)
+            target_cost = _next_reward_target(streamer, lead_bal)
+            if target_cost and lead_bal >= int(target_cost * 0.75):
+                solo_finish_target = target_cost
+                eligible_mains = eligible_mains[:1]
+
         main_batches: Dict[Any, List[Dict[str, Any]]] = {}
         main_meta: Dict[str, Dict[str, Any]] = {}
         total_mains_stake = 0
@@ -530,6 +562,8 @@ class MasterCrossBetEngine:
         if strategy == "consensus_funnel":
             high_conf = analysis.get("consensus_pct", 55.0) >= 65.0 and analysis.get("total_voters", 0) >= 15
             tier_key = "consensus_high" if high_conf else "consensus_med"
+        elif strategy == "contrarian_funnel":
+            tier_key = "consensus_med"
         elif strategy in _MAIN_TIER_PARAMS:
             tier_key = strategy
         else:
@@ -541,6 +575,9 @@ class MasterCrossBetEngine:
             if strategy == "random_gamble":
                 # 50/50 Coin Flip / Dice: strict capital preservation
                 amt = max(10, min(150, int(balance * 0.03)))
+            elif balance < 3000 and strategy in ("controlled_funnel", "statistical_edge", "consensus_funnel", "contrarian_funnel"):
+                # Bootstrap Turbo: accelerate low-balance Mains (<3k) past seed zone
+                amt = max(10, min(balance, 2100, int(balance * 0.70)))
             else:
                 tier_bucket = 0 if rank_idx == 0 else (1 if rank_idx <= 2 else 2)
                 vp_pct, vp_cap, std_pct, std_cap = _MAIN_TIER_PARAMS[tier_key][tier_bucket]
@@ -566,9 +603,10 @@ class MasterCrossBetEngine:
             if not eligible_mains:
                 return []
 
+            solo_tag = f" | SOLO_FINISH→{solo_finish_target:,}" if solo_finish_target else ""
             logger.info(
                 f"🏆 Main Collector Group ({len(eligible_mains)}/{len(hero_accs)} on {streamer} | "
-                f"freq={freq_tier} {freq_profile['preds_per_hour']}/hr x{freq_mult} | mains_stake={total_mains_stake:,}): "
+                f"freq={freq_tier} {freq_profile['preds_per_hour']}/hr x{freq_mult}{solo_tag} | mains_stake={total_mains_stake:,}): "
                 + ", ".join(f"#{main_meta[h['alias']]['rank']} {h['alias']}={main_meta[h['alias']]['amount']:,}" for h in eligible_mains)
             )
 
@@ -670,7 +708,7 @@ class MasterCrossBetEngine:
                 out_title = hero_title if pick_hero_side else feeder_title
                 role = "COINFLIP_HEDGE_HERO" if pick_hero_side else "COINFLIP_HEDGE_FEEDER"
                 amt = max(10, min(250, int(balance * 0.15)))
-            elif strategy == "consensus_funnel":
+            elif strategy in ("consensus_funnel", "contrarian_funnel"):
                 out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
                 eff_pct = min(0.80, base_feed_pct * freq_mult)
                 eff_cap = int(max(self.max_feeder_bet, base_feed_cap) * max(0.85, freq_mult)) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
@@ -795,7 +833,7 @@ class MasterCrossBetEngine:
             # Wait briefly for real chat votes on standard predictions; fast <8s dispatch handles short 60s preds safely
             should_fire_now = (
                 strategy in ("controlled_funnel", "statistical_edge", "random_gamble")
-                or (voters >= 15 and strategy == "consensus_funnel")
+                or (voters >= 15 and strategy in ("consensus_funnel", "contrarian_funnel"))
                 or (elapsed >= max_wait_elapsed)
                 or (remaining <= late_remaining_trigger)
             )
