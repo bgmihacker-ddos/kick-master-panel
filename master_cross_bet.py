@@ -35,14 +35,14 @@ _SEEDED_STREAMER_PRIORS: Dict[str, Dict[str, Any]] = {
 }
 
 _REWARD_MILESTONES: Dict[str, List[int]] = {
-    "harshkhelraay": [80000, 120000],
-    "hydraflick": [30000, 70000],
-    "s8ul_sid": [90000, 180000],
-    "nonstopgaming": [155111, 180333, 300000],
+    "harshkhelraay": [80000],     # 1K VALORANT POINTS — hard lock until redeemed
+    "hydraflick": [70000],        # 1000 Valorant Points — hard lock until redeemed
+    "s8ul_sid": [90000],          # 500 gpay — hard lock until redeemed
+    "nonstopgaming": [155111],    # 250 REEDEM CODE — hard lock until redeemed
     "sikhwarrior": [50000],
-    "soulzeref": [100000],
+    "soulzeref": [100000],        # Valorant Points Redeem — hard lock until redeemed
     "pinkcess": [250000],
-    "binks69": [500000],
+    "binks69": [500000],          # VP — hard lock until redeemed
 }
 
 
@@ -54,13 +54,12 @@ def _next_reward_target(streamer: str, balance: int) -> Optional[int]:
 
 
 def _reward_lock_surplus(streamer: str, balance: int) -> Optional[int]:
-    """If balance sits within +15% above an unlocked reward milestone, return surplus above it (so reward isn't lost)."""
-    unlocked = [m for m in sorted(_REWARD_MILESTONES.get(streamer.lower(), [])) if balance >= m]
-    if not unlocked:
+    """Hard-lock any Main once it reaches an unlocked priority reward milestone (0 bet until manually redeemed)."""
+    milestones = sorted(_REWARD_MILESTONES.get(streamer.lower(), []))
+    if not milestones:
         return None
-    top_unlocked = unlocked[-1]
-    if balance < int(top_unlocked * 1.15):
-        return max(0, balance - top_unlocked)
+    if balance >= milestones[0]:
+        return 0
     return None
 
 
@@ -309,6 +308,7 @@ class MasterCrossBetEngine:
         self.first_seen_predictions: Dict[str, float] = {}
         self._recently_live_preds: Dict[str, float] = {}
         self._pending_resolutions: Dict[str, Dict[str, Any]] = {}
+        self._inflight_streamers: set = set()
         self._last_429_warn: float = 0.0
         self._thread_local = threading.local()
         self.active_prediction: Optional[Dict[str, Any]] = None
@@ -347,6 +347,26 @@ class MasterCrossBetEngine:
                     logger.warning(f"[MasterCrossBet] Kick predictions poll HTTP {resp.status_code} on {streamer}")
         except Exception as e:
             logger.debug(f"[MasterCrossBet] Poll error for {streamer}: {e}")
+        return None
+
+    def fetch_live_account_points(self, streamer: str, token: str) -> Optional[int]:
+        """Fetch live point balance from Kick API for accurate RewardLockShield checks."""
+        if not token:
+            return None
+        url = f"https://kick.com/api/v2/channels/{streamer}/points"
+        try:
+            sess = self._get_http_session()
+            resp = sess.get(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Referer": f"https://kick.com/{streamer}/"},
+                timeout=5,
+            )
+            if resp.status_code == 200:
+                pts = resp.json().get("data", {}).get("points")
+                if pts is not None:
+                    return int(pts)
+        except Exception as e:
+            logger.debug(f"[MasterCrossBet] Live points lookup failed for {streamer}: {e}")
         return None
 
     def parse_prediction(self, raw_data: Any) -> Optional[Dict[str, Any]]:
@@ -578,6 +598,26 @@ class MasterCrossBetEngine:
         hero_accs = [a for a in all_accounts if a["alias"] in hero_aliases_set]
         other_accs = [a for a in all_accounts if a["alias"] not in hero_aliases_set]
         executed_bets = []
+
+        # Refresh live Kick balance for Mains near/above milestone so stale worker cache never leaks past RewardLockShield
+        milestones = sorted(_REWARD_MILESTONES.get(streamer.lower(), []))
+        min_milestone = milestones[0] if milestones else 0
+        if min_milestone > 0 and hero_accs:
+            near_threshold = int(min_milestone * 0.65)
+            near_mains = [h for h in hero_accs if h.get("actual_pts", 0) >= near_threshold]
+            if near_mains:
+                async def _refresh_main(h_obj: Dict[str, Any]):
+                    tok = self.hero_accounts_map.get(h_obj["alias"], {}).get("token")
+                    if not tok and h_obj["alias"] == self.hero_alias:
+                        tok = self.hero_token
+                    if not tok:
+                        return
+                    live_pts = await asyncio.to_thread(self.fetch_live_account_points, streamer, tok)
+                    if live_pts is not None:
+                        h_obj["actual_pts"] = live_pts
+                        h_obj["points"] = live_pts
+
+                await asyncio.gather(*[_refresh_main(h) for h in near_mains], return_exceptions=True)
 
         # Sort Hero accounts by actual points descending: Tier #1 gets highest weight to hit redemptions fast!
         hero_accs = sorted(hero_accs, key=lambda a: a.get("actual_pts", 0), reverse=True)
@@ -910,6 +950,9 @@ class MasterCrossBetEngine:
 
     async def check_single_streamer(self, streamer: str):
         """Polls a single streamer for active prediction and fires instant auto-bet safely within timer."""
+        if streamer in self._inflight_streamers:
+            return
+        self._inflight_streamers.add(streamer)
         try:
             raw_p = await asyncio.to_thread(self.fetch_streamer_prediction, streamer)
             self._check_resolved_prediction(raw_p, streamer)
@@ -1012,6 +1055,8 @@ class MasterCrossBetEngine:
             await self.execute_fleet_cross_bet(analysis)
         except Exception as e:
             logger.debug(f"[StreamerCheck] {streamer} notice: {e}")
+        finally:
+            self._inflight_streamers.discard(streamer)
 
     async def run_loop(self):
         """Central loop monitoring live predictions concurrently (live channels every 2.5s, full sweep every 15s)."""
