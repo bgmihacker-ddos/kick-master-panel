@@ -1113,16 +1113,14 @@ class MasterCrossBetEngine:
             voters = analysis.get("total_voters", 0)
             strategy = analysis.get("strategy")
 
-            # Timer-first wait ceilings: ALWAYS guarantee >=12s left to fire so short timers are never skipped!
+            # Timer-first user-wait window: wait for real public/score-driven bets to settle,
+            # while ALWAYS leaving >= 14-22s remaining so the 8-10s fleet batch lands safely before lock!
             if duration <= 35:
-                late_remaining_trigger = max(12, int(duration * 0.40))
-                max_wait_elapsed = 6
+                late_remaining_trigger = max(14, int(duration * 0.45))
             elif duration <= 75:
-                late_remaining_trigger = max(15, int(duration * 0.30))
-                max_wait_elapsed = 18
+                late_remaining_trigger = max(19, int(duration * 0.32))
             else:
-                late_remaining_trigger = max(20, min(28, int(duration * 0.25)))
-                max_wait_elapsed = 25
+                late_remaining_trigger = 22
 
             # Late arrival safeguard (3-6s left): Mains-only if odds >= 1.35x, avoiding locked-out feeder races
             if remaining < 6:
@@ -1136,8 +1134,7 @@ class MasterCrossBetEngine:
             else:
                 should_fire_now = (
                     (strategy == "controlled_funnel")
-                    or (voters >= 15 and strategy in ("statistical_edge", "consensus_funnel", "contrarian_funnel"))
-                    or (elapsed >= max_wait_elapsed)
+                    or (voters >= 120 and remaining <= max(late_remaining_trigger, int(duration * 0.45)))
                     or (remaining <= late_remaining_trigger)
                 )
 
