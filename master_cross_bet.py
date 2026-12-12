@@ -1166,7 +1166,12 @@ class MasterCrossBetEngine:
             base_feed_pct, base_feed_cap = 0.15, 500
 
         late_mains_only = bool(analysis.get("late_mains_only"))
-        feeder_freq_mult = max(0.85, freq_mult)
+        consec_losses = int(freq_profile.get("consecutive_losses", 0) or 0)
+        feeder_rebound_mult = 1.45 if consec_losses >= 2 else (1.25 if consec_losses == 1 else 1.0)
+        max_feed_pct = 0.92 if consec_losses >= 2 else (0.88 if consec_losses == 1 else 0.80)
+        # Never shrink feeders during a Main loss brake: Feeders just won on the opposite side, so push harder!
+        base_feeder_mult = 1.0 if freq_profile.get("loss_brake_active") else max(0.85, freq_mult)
+        feeder_freq_mult = round(base_feeder_mult * feeder_rebound_mult, 2)
 
         def _plan_feeder_orders(mains_stake_val: int, cap_ratio_val: float):
             orders = []
@@ -1174,6 +1179,8 @@ class MasterCrossBetEngine:
             opp_pump = 0
             if late_mains_only:
                 return orders, hero_pump, opp_pump
+            eff_light_pct = min(0.30, base_feed_pct * feeder_rebound_mult) if capture_mode == "WHALE_CROWDED_LIGHT" else base_feed_pct
+            eff_light_cap = int(base_feed_cap * feeder_rebound_mult) if capture_mode == "WHALE_CROWDED_LIGHT" else base_feed_cap
             for idx, acc in enumerate(other_accs):
                 balance = acc.get("actual_pts", 0)
                 alias = acc["alias"]
@@ -1187,8 +1194,8 @@ class MasterCrossBetEngine:
                     out_id = hero_id if pick_hero_side else feeder_id
                     out_title = hero_title if pick_hero_side else feeder_title
                     role = "ARBITRAGE_HEDGE" if pick_hero_side else "ODDS_PUMP"
-                    eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
-                    eff_cap = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                    eff_pct = min(max_feed_pct, eff_light_pct * feeder_freq_mult)
+                    eff_cap = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else eff_light_cap
                     amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
                 elif strategy == "random_gamble":
                     pick_hero_side = (idx % 2 == 0)
@@ -1200,22 +1207,22 @@ class MasterCrossBetEngine:
                     out_id, out_title, role = feeder_id, feeder_title, "SIDE_ODDS_PUMP"
                     amt = max(10, min(balance, 15000, int(balance * 0.90)))
                 elif strategy in ("consensus_funnel", "contrarian_funnel"):
-                    out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
-                    eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
-                    eff_cap = int(max(self.max_feeder_bet, base_feed_cap) * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                    out_id, out_title, role = feeder_id, feeder_title, "FEEDER_SURGE" if feeder_rebound_mult > 1.0 else "FEEDER_DONOR"
+                    eff_pct = min(max_feed_pct, eff_light_pct * feeder_freq_mult)
+                    eff_cap = int(max(self.max_feeder_bet, base_feed_cap) * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else eff_light_cap
                     amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
                 else:
-                    if mains_stake_val >= 3000:
-                        pick_hero_side = (idx % 20 == 0) if cap_ratio_val >= 0.45 else (idx % 10 == 0)
-                        eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
-                        eff_cap = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else base_feed_cap
+                    if mains_stake_val >= 3000 or feeder_rebound_mult > 1.0:
+                        pick_hero_side = (idx % 20 == 0) if (cap_ratio_val >= 0.45 or feeder_rebound_mult > 1.0) else (idx % 10 == 0)
+                        eff_pct = min(max_feed_pct, eff_light_pct * feeder_freq_mult)
+                        eff_cap = int(base_feed_cap * feeder_freq_mult) if capture_mode != "WHALE_CROWDED_LIGHT" else eff_light_cap
                     else:
                         pick_hero_side = (idx % 4 == 0)
                         eff_pct = 0.30 * feeder_freq_mult
                         eff_cap = 1500
                     out_id = hero_id if pick_hero_side else feeder_id
                     out_title = hero_title if pick_hero_side else feeder_title
-                    role = "ARBITRAGE_HEDGE" if pick_hero_side else "LIQUIDITY_DONOR"
+                    role = "ARBITRAGE_HEDGE" if pick_hero_side else ("FEEDER_SURGE" if feeder_rebound_mult > 1.0 else "LIQUIDITY_DONOR")
                     amt = max(10, min(balance, eff_cap, int(balance * eff_pct)))
 
                 if out_id == hero_id:
@@ -1427,9 +1434,10 @@ class MasterCrossBetEngine:
             return ok_mains
 
         # 2. Smart Pool-Capture Feeder Sizing + Frequency Adaptive Pacing
+        surge_tag = f", feeder_surge=x{feeder_rebound_mult:.2f}" if feeder_rebound_mult > 1.0 else ""
         logger.info(
             f"🎯 [PoolCapture] {streamer}: mode={capture_mode} (mains={total_mains_stake:,} vs public_hero={hero_pool_pts:,}, "
-            f"share={capture_ratio*100:.1f}%, live_odds={live_hero_odds:.2f}x, est_post={projected_odds:.2f}x, freq={freq_tier} x{freq_mult})"
+            f"share={capture_ratio*100:.1f}%, live_odds={live_hero_odds:.2f}x, est_post={projected_odds:.2f}x, freq={freq_tier} x{freq_mult}{surge_tag})"
         )
 
         worker_batches: Dict[Any, List[Dict[str, Any]]] = {}
