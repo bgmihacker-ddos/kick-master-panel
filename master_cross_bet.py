@@ -36,7 +36,7 @@ _SEEDED_STREAMER_PRIORS: Dict[str, Dict[str, Any]] = {
 
 _POS_WORDS = {"us", "yes", "win", "won", "haan", "han", "live", "chicken", "wwcd", "booyah", "pass", "victory", "w"}
 _NEG_WORDS = {"them", "no", "nahi", "nah", "nope", "lose", "loss", "lost", "dip", "har", "haar", "out", "dead", "nhi", "fail", "defeat", "l", "opps", "opp"}
-_SIDE_WORDS = {"attack", "defense", "attacker", "defender", "ct", "t", "left", "right", "red", "blue"}
+_SIDE_WORDS = {"attack", "defense", "attacker", "defender", "ct", "t", "att", "def"}
 
 
 def _map_outcomes_by_streamer_result(title: str, outcomes: List[Dict[str, Any]]):
@@ -606,7 +606,7 @@ class MasterCrossBetEngine:
         )
 
         # Map-side flips (e.g. Side: Attack vs Defense): pick the lighter public pool side,
-        # bet 5k per eligible Main, and pump the opposite side with feeders for 5x-10x odds.
+        # bet 10k per eligible Main, and pump the opposite side with feeders for 5x-10x odds.
         title_low = (title or "").strip().lower()
         has_side_words = any(
             bool(set(re.sub(r"[^a-z0-9\s]", "", (o.get("title") or "").lower()).split()) & _SIDE_WORDS)
@@ -943,8 +943,8 @@ class MasterCrossBetEngine:
                 # 50/50 Coin Flip / Dice: strict capital preservation
                 amt = max(10, min(150, int(balance * 0.03)))
             elif strategy == "side_odds_pump":
-                # Side Flip 5x-10x Mode: bet 5,000 per eligible Main while Feeders inflate opposite pool
-                base_side = min(balance, 5000)
+                # Side Flip 5x-10x Mode: bet 10,000 per eligible Main while Feeders inflate opposite pool
+                base_side = min(balance, 10000)
                 if surplus_cap is not None:
                     base_side = min(base_side, surplus_cap)
                 amt = max(10, base_side)
