@@ -734,6 +734,14 @@ class MasterCrossBetEngine:
                 scaled_cap = int(base_cap * max(1.0, freq_mult))
                 amt = max(10, min(balance, scaled_cap, int(balance * scaled_pct)))
 
+            next_m = _next_reward_target(streamer, balance)
+            if surplus_cap is None and next_m and (next_m - balance) <= 3000 and strategy != "random_gamble":
+                # Near-Milestone Finisher Guard: within 3k of base reward (e.g. 77k-79.9k vs 80k),
+                # cap bet at 1,000-1,500 so one upset doesn't drop balance back to ~65k.
+                gap = max(10, next_m - balance)
+                finisher_cap = max(1000, min(1500, gap + 400))
+                amt = min(amt, finisher_cap)
+
             if surplus_cap is not None:
                 amt = min(amt, surplus_cap)
 
