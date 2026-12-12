@@ -219,15 +219,27 @@ class StreamerLearningTracker:
             if entry.get("win_rate") is None:
                 entry["win_rate"] = _SEEDED_STREAMER_PRIORS[s_name]["win_rate"]
 
-    def update_peak_balance(self, streamer: str, lead_balance: int) -> int:
-        """Tracks the Lead Main's high-water balance so post-loss recovery knows how much to reclaim."""
+    def update_peak_balance(self, streamer: str, lead_balance: int, recent_loss_exposure: int = 0) -> int:
+        """Tracks high-water balance and auto-resets peak/streak when a manual VP/UPI redemption drop occurs."""
         key = streamer.lower()
         entry = self.data.setdefault(key, self._default_entry(key))
+        prev_bal = int(entry.get("last_lead_balance", 0) or 0)
         peak = int(entry.get("peak_balance", 0) or 0)
+        entry["last_lead_balance"] = int(lead_balance)
+        if prev_bal >= 45000 and (prev_bal - lead_balance) >= 40000 and (prev_bal - lead_balance) > (recent_loss_exposure + 25000):
+            entry["peak_balance"] = int(lead_balance)
+            entry["consecutive_losses"] = 0
+            self._save(force=True)
+            logger.info(
+                f"🎁 [RedeemDetected] {streamer}: wallet dropped {prev_bal:,} -> {lead_balance:,} "
+                f"(redeemed!) — resetting peak_balance & loss streak."
+            )
+            return int(lead_balance)
         if lead_balance > peak:
             entry["peak_balance"] = int(lead_balance)
             self._save()
             return int(lead_balance)
+        self._save()
         return peak
 
     def _save(self, force: bool = False):
@@ -574,6 +586,12 @@ class MasterCrossBetEngine:
         self._pending_resolutions: Dict[str, Dict[str, Any]] = {}
         self._inflight_streamers: set = set()
         self._dispatched_main_keys: set = set()
+        self._main_dispatch_lock = asyncio.Lock()
+        extra_hero_users = {str(u).lower() for u in self.config.get("hero_usernames", []) if u}
+        for v in (self.hero_accounts_map or {}).values():
+            if isinstance(v, dict) and v.get("username"):
+                extra_hero_users.add(str(v["username"]).lower())
+        self._self_main_usernames = {"xyroplayzz"} | extra_hero_users
         self._last_429_warn: float = 0.0
         self._thread_local = threading.local()
         self.active_prediction: Optional[Dict[str, Any]] = None
@@ -806,6 +824,21 @@ class MasterCrossBetEngine:
         p_base += (bot_wr - 0.55) * 0.35
         return round(max(0.40, min(0.72, p_base)), 3)
 
+    def _extract_manual_self_bets(self, outcomes: List[Dict[str, Any]]) -> Dict[str, int]:
+        """Returns {outcome_id: pts} for any configured Main username (e.g. XyroPlayzz) visible in Kick top_users."""
+        found: Dict[str, int] = {}
+        for o in (outcomes or []):
+            oid = o.get("id")
+            if not oid:
+                continue
+            for tu in (o.get("top_users") or []):
+                uname = str(tu.get("username") or "").strip().lower()
+                if uname and uname in self._self_main_usernames:
+                    amt = int(tu.get("amount", 0) or 0)
+                    if amt > 0:
+                        found[oid] = found.get(oid, 0) + amt
+        return found
+
     def analyze_prediction(self, pred: Dict[str, Any], streamer: str) -> Optional[Dict[str, Any]]:
         outcomes = pred.get("outcomes", [])
         if len(outcomes) < 2:
@@ -815,8 +848,27 @@ class MasterCrossBetEngine:
         title_lower = title.lower()
         streamer_lower = streamer.lower()
 
-        total_voters = sum((o.get("vote_count", 0) or o.get("voters_count", 0) or 0) for o in outcomes)
-        total_points = sum((o.get("total_vote_amount", 0) or 0) for o in outcomes)
+        pred_id = pred.get("id")
+        manual_by_oid: Dict[str, int] = {}
+        analysis_outcomes = outcomes
+        if pred_id and pred_id not in self.processed_predictions:
+            manual_by_oid = self._extract_manual_self_bets(outcomes)
+            if manual_by_oid:
+                analysis_outcomes = []
+                for o in outcomes:
+                    oid = o.get("id")
+                    m_amt = manual_by_oid.get(oid, 0)
+                    if m_amt > 0:
+                        oc = dict(o)
+                        oc["total_vote_amount"] = max(0, int(o.get("total_vote_amount", 0) or 0) - m_amt)
+                        vc = int(o.get("vote_count", 0) or o.get("voters_count", 0) or 0)
+                        oc["vote_count"] = max(0, vc - 1)
+                        analysis_outcomes.append(oc)
+                    else:
+                        analysis_outcomes.append(o)
+
+        total_voters = sum((o.get("vote_count", 0) or o.get("voters_count", 0) or 0) for o in analysis_outcomes)
+        total_points = sum((o.get("total_vote_amount", 0) or 0) for o in analysis_outcomes)
         controlled_set = {s.lower() for s in self.config.get("controlled_streamers", [])}
         is_controlled = (streamer_lower in controlled_set)
 
@@ -828,10 +880,9 @@ class MasterCrossBetEngine:
         watcher_pts_edge = 50.0
         form_aligned: Optional[bool] = None
 
-        # Snapshot pre-feeder public watcher choice so future RESOLVED outcomes train watcher accuracy cleanly
-        pred_id = pred.get("id")
+        # Snapshot pre-feeder public watcher choice (excluding own manual XyroPlayzz clicks)
         if pred_id and pred_id not in self.processed_predictions and total_voters >= 4:
-            w_top, _, _, _, _ = self._resolve_standard_prediction(outcomes, total_voters, total_points)
+            w_top, _, _, _, _ = self._resolve_standard_prediction(analysis_outcomes, total_voters, total_points)
             self._pred_watcher_picks[pred_id] = {"watcher_outcome_id": w_top.get("id"), "category": category}
             if len(self._pred_watcher_picks) > 250:
                 self._pred_watcher_picks = dict(list(self._pred_watcher_picks.items())[-125:])
@@ -880,7 +931,7 @@ class MasterCrossBetEngine:
                 confluence_mult = float(cat_learn.get("cat_mult", 1.0) or 1.0)
             else:
                 hero_outcome, feeder_outcome, strategy, consensus_pct, confluence_mode, confluence_mult, watcher_pts_edge, form_aligned = self._resolve_streamer_confluence(
-                    streamer, title, outcomes, total_voters, total_points, form, cat_learn
+                    streamer, title, analysis_outcomes, total_voters, total_points, form, cat_learn
                 )
 
         elif "8bit_goldy" in streamer_lower and any(kw in title_lower for kw in ["bank", "heist", "robbery", "sandy", "cop", "pd"]):
@@ -900,11 +951,11 @@ class MasterCrossBetEngine:
                 confluence_mode = "STATISTICAL_EDGE"
             else:
                 hero_outcome, feeder_outcome, strategy, consensus_pct, confluence_mode, confluence_mult, watcher_pts_edge, form_aligned = self._resolve_streamer_confluence(
-                    streamer, title, outcomes, total_voters, total_points, form, cat_learn
+                    streamer, title, analysis_outcomes, total_voters, total_points, form, cat_learn
                 )
 
         elif streamer_lower == "sherlock" or any(kw in title_lower for kw in ["coin", "flip", "heads", "tails", "bo3", "dice", "roll", "odd", "even", "aa", "bb", "lower side", "higher side"]):
-            hero_outcome, feeder_outcome, _, _, watcher_pts_edge = self._resolve_standard_prediction(outcomes, total_voters, total_points)
+            hero_outcome, feeder_outcome, _, _, watcher_pts_edge = self._resolve_standard_prediction(analysis_outcomes, total_voters, total_points)
             strategy = "random_gamble"
             consensus_pct = 50.0
             confluence_mode = "RANDOM_GAMBLE"
@@ -912,7 +963,7 @@ class MasterCrossBetEngine:
 
         else:
             hero_outcome, feeder_outcome, strategy, consensus_pct, confluence_mode, confluence_mult, watcher_pts_edge, form_aligned = self._resolve_streamer_confluence(
-                streamer, title, outcomes, total_voters, total_points, form, cat_learn
+                streamer, title, analysis_outcomes, total_voters, total_points, form, cat_learn
             )
 
         # Contrarian fade: auto-learned weak watcher categories OR soulzeref historical fade
@@ -928,16 +979,21 @@ class MasterCrossBetEngine:
             confluence_mode = "LEARNED_CONTRARIAN" if cat_learn.get("contrarian_learned") else "CONTRARIAN_FADE"
 
         p_est = self._estimate_hero_win_prob(strategy, form, form_aligned, cat_learn, watcher_pts_edge)
-        odds_0 = float(hero_outcome.get("return_rate", 0) or hero_outcome.get("multiplier", 0) or 1.0)
-        odds_1 = float(feeder_outcome.get("return_rate", 0) or feeder_outcome.get("multiplier", 0) or 1.0)
-        hero_pool_pts = int(hero_outcome.get("total_vote_amount", 0) or 0)
-        feeder_pool_pts = int(feeder_outcome.get("total_vote_amount", 0) or 0)
+        # Keep real Kick pools/odds for EV & pool math (even if analysis_outcomes discounted manual self bet)
+        raw_hero = next((o for o in outcomes if o.get("id") == hero_outcome.get("id")), hero_outcome)
+        raw_feeder = next((o for o in outcomes if o.get("id") == feeder_outcome.get("id")), feeder_outcome)
+        odds_0 = float(raw_hero.get("return_rate", 0) or raw_hero.get("multiplier", 0) or 1.0)
+        odds_1 = float(raw_feeder.get("return_rate", 0) or raw_feeder.get("multiplier", 0) or 1.0)
+        hero_pool_pts = int(raw_hero.get("total_vote_amount", 0) or 0)
+        feeder_pool_pts = int(raw_feeder.get("total_vote_amount", 0) or 0)
 
         return {
             "prediction_id": pred["id"],
             "title": pred.get("title", ""),
             "streamer": streamer,
             "category": category,
+            "duration": int(pred.get("duration", 60) or 60),
+            "manual_self_by_outcome": manual_by_oid,
             "strategy": strategy,
             "confluence_mode": confluence_mode,
             "confluence_mult": confluence_mult,
@@ -956,8 +1012,8 @@ class MasterCrossBetEngine:
             "consensus_pct": consensus_pct,
             "is_controlled": is_controlled,
             "remaining_seconds": pred.get("remaining_seconds", 30),
-            "total_points": total_points,
-            "total_voters": total_voters
+            "total_points": sum((o.get("total_vote_amount", 0) or 0) for o in outcomes),
+            "total_voters": sum((o.get("vote_count", 0) or o.get("voters_count", 0) or 0) for o in outcomes),
         }
 
     async def execute_fleet_cross_bet(self, analysis: Dict[str, Any]):
@@ -1030,18 +1086,23 @@ class MasterCrossBetEngine:
             *[_refresh_main(h) for h in near_mains],
             return_exceptions=True,
         )
+        manual_by_oid = dict(analysis.get("manual_self_by_outcome") or {})
         fresh_raw_pred = refresh_results[0] if refresh_results and not isinstance(refresh_results[0], Exception) else None
         if isinstance(fresh_raw_pred, dict):
             fresh_pred_obj = self.parse_prediction(fresh_raw_pred)
             if fresh_pred_obj:
-                for out_item in fresh_pred_obj.get("outcomes", []):
+                fresh_outs = fresh_pred_obj.get("outcomes", [])
+                live_manual = self._extract_manual_self_bets(fresh_outs)
+                if live_manual:
+                    manual_by_oid = live_manual
+                for out_item in fresh_outs:
                     oid = out_item.get("id")
                     o_pts = int(out_item.get("total_vote_amount", 0) or 0)
                     if oid == hero_id:
                         analysis["hero_pool_pts"] = o_pts
                     elif oid == feeder_id:
                         analysis["feeder_pool_pts"] = o_pts
-                tot_live_p = sum(int(o.get("total_vote_amount", 0) or 0) for o in fresh_pred_obj.get("outcomes", []))
+                tot_live_p = sum(int(o.get("total_vote_amount", 0) or 0) for o in fresh_outs)
                 if tot_live_p > 0 and analysis.get("hero_pool_pts", 0) > 0:
                     analysis["hero_odds"] = round(tot_live_p / analysis["hero_pool_pts"], 4)
 
@@ -1083,9 +1144,16 @@ class MasterCrossBetEngine:
             )
 
         solo_finish_target = None
+        recent_loss_exposure = sum(
+            int(b.get("amount", 0) or 0)
+            for h_rec in self.bet_history[:4]
+            if (h_rec.get("streamer") or "").lower() == streamer.lower()
+            for b in (h_rec.get("bets") or [])
+            if b.get("role") == "PRIMARY_HERO_COLLECTOR"
+        )
         if eligible_mains and strategy != "random_gamble":
             lead_bal = eligible_mains[0][0].get("actual_pts", 0)
-            peak_bal = self.learning_tracker.update_peak_balance(streamer, lead_bal)
+            peak_bal = self.learning_tracker.update_peak_balance(streamer, lead_bal, recent_loss_exposure=recent_loss_exposure)
             target_cost = _next_reward_target(streamer, lead_bal)
             if target_cost and lead_bal >= int(target_cost * 0.75):
                 solo_finish_target = target_cost
@@ -1304,11 +1372,49 @@ class MasterCrossBetEngine:
                     })
             return ok_bets
 
-        # Phase 1: Fire non-Main workers (Miners 3-11) FIRST (<=10s) so real post-feeder Kick odds settle,
-        # while any feeders sharing Miner-2 wait until after Mains so Miner-2's queue never blocks Mains.
+        # Two-Phase Feeders-First applies ONLY to standard 45s+ predictions;
+        # Side (5x-10x) & fast <45s bets fire Mains FIRST so snipers never steal odds and fast timers never lock out Mains.
+        pred_duration = int(analysis.get("duration", 60) or 60)
+        use_two_phase = (
+            (strategy not in ("side_odds_pump", "controlled_funnel", "random_gamble"))
+            and (pred_duration >= 45)
+            and (not late_mains_only)
+        )
         main_workers = {h["worker"] for h, _ in eligible_mains}
-        phase1_batches = {w: items for w, items in worker_batches.items() if w not in main_workers}
-        post_main_feeder_batches = {w: items for w, items in worker_batches.items() if w in main_workers}
+        phase1_batches = {w: items for w, items in worker_batches.items() if use_two_phase and w not in main_workers}
+        post_main_feeder_batches = {w: items for w, items in worker_batches.items() if w not in phase1_batches}
+
+        min_ev_odds = 2.40 if strategy == "side_odds_pump" else (1.22 if strategy == "statistical_edge" else (1.30 if strategy in ("consensus_funnel", "contrarian_funnel", "balanced_arbitrage") else 1.0))
+        p_est = float(analysis.get("p_est", 0.56) or 0.56)
+        low_odds_guard = False
+
+        # Fix #2 & #3: Pre-Phase-1 Feasibility & Manual Opposite-Side Check
+        pre_manual_opp = int(manual_by_oid.get(feeder_id, 0) or 0)
+        if pre_manual_opp >= 1000:
+            phase1_batches = {}
+            post_main_feeder_batches = {}
+            low_odds_guard = True
+            logger.warning(
+                f"🛑 [SelfBetGuard-Pre] {streamer}: XyroPlayzz already bet {pre_manual_opp:,} on opposite side — aborting Mains & Feeders!"
+            )
+        elif use_two_phase and phase1_batches and hero_pool_pts > 0:
+            p1_h = sum(it["amount"] for items in phase1_batches.values() for it in items if it["outcome_id"] == hero_id)
+            p1_o = sum(it["amount"] for items in phase1_batches.values() for it in items if it["outcome_id"] != hero_id)
+            r_h = sum(it["amount"] for items in post_main_feeder_batches.values() for it in items if it["outcome_id"] == hero_id)
+            r_o = sum(it["amount"] for items in post_main_feeder_batches.values() for it in items if it["outcome_id"] != hero_id)
+            max_den = max(1, hero_pool_pts + total_mains_stake + p1_h + r_h)
+            max_tot = max_den + feeder_pool_pts + p1_o + r_o
+            max_raw = max_tot / max_den
+            max_eff = max_raw * 0.92 if hero_pool_pts >= 20000 else max_raw
+            max_ev = (p_est * max_eff) - 1.0
+            if max_eff < min_ev_odds or max_ev <= 0.015:
+                phase1_batches = {}
+                post_main_feeder_batches = {}
+                low_odds_guard = True
+                logger.warning(
+                    f"⏭️ [PreFeederSkip] {streamer} '{analysis.get('title')}' max achievable eff_odds={max_eff:.2f}x "
+                    f"(EV={max_ev*100:+.1f}%) — skipping Feeders & cutting Mains!"
+                )
 
         t_start = time.time()
         phase1_hero_landed = 0
@@ -1316,9 +1422,9 @@ class MasterCrossBetEngine:
         if phase1_batches:
             logger.info(
                 f"🚀 [Phase1-FeedersFirst] {streamer}: dispatching {sum(len(v) for v in phase1_batches.values())} feeders across "
-                f"{len(phase1_batches)} workers (10s window) before sizing Mains..."
+                f"{len(phase1_batches)} workers (7.5s window) before sizing Mains..."
             )
-            p1_tasks = [asyncio.wait_for(dispatch_worker_feeders(w, items), timeout=10.0) for w, items in phase1_batches.items()]
+            p1_tasks = [asyncio.wait_for(dispatch_worker_feeders(w, items), timeout=7.5) for w, items in phase1_batches.items()]
             p1_res = await asyncio.gather(*p1_tasks, return_exceptions=True)
             for res_list in p1_res:
                 if isinstance(res_list, list):
@@ -1334,6 +1440,9 @@ class MasterCrossBetEngine:
             live_pred_f = (live_after_f.get("prediction") or live_after_f.get("data", {}).get("prediction") or live_after_f) if isinstance(live_after_f, dict) else None
             if isinstance(live_pred_f, dict) and live_pred_f.get("id") == pred_id:
                 p_outs = live_pred_f.get("outcomes") or []
+                live_manual_f = self._extract_manual_self_bets(p_outs)
+                if live_manual_f:
+                    manual_by_oid = live_manual_f
                 h_real_f = next((int(o.get("total_vote_amount", 0) or 0) for o in p_outs if o.get("id") == hero_id), None)
                 f_real_f = next((int(o.get("total_vote_amount", 0) or 0) for o in p_outs if o.get("id") == feeder_id), None)
                 if h_real_f is not None and f_real_f is not None:
@@ -1368,14 +1477,19 @@ class MasterCrossBetEngine:
         # Conditional LOSS_BRAKE: on genuine strong >= 2.05x recovery spots, don't crush stake down to ~1k
         strong_recovery_spot = (confluence_mode in ("CONFLUENCE_AGREE", "LEARNED_CONTRARIAN", "FORM_OVERRIDE")) and (effective_odds >= 2.05)
         active_freq_mult = freq_mult
-        if freq_profile.get("loss_brake_active") and strong_recovery_spot:
+        if freq_profile.get("loss_brake_active") and strong_recovery_spot and not low_odds_guard:
             active_freq_mult = max(0.85, freq_mult)
             main_batches, main_meta, total_mains_stake = _build_main_batches(active_freq_mult)
             projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
 
-        low_odds_guard = False
-        min_ev_odds = 2.40 if strategy == "side_odds_pump" else (1.22 if strategy == "statistical_edge" else (1.30 if strategy in ("consensus_funnel", "contrarian_funnel", "balanced_arbitrage") else 1.0))
-        if hero_pool_pts > 0 and effective_odds < min_ev_odds and total_mains_stake > 0:
+        if low_odds_guard and total_mains_stake > 0:
+            total_mains_stake = 0
+            for w, items in main_batches.items():
+                for it in items:
+                    it["amount"] = min(it["amount"], 200)
+                    main_meta[it["alias"]]["amount"] = it["amount"]
+                    total_mains_stake += it["amount"]
+        elif hero_pool_pts > 0 and effective_odds < min_ev_odds and total_mains_stake > 0:
             dilute = 0.92 if (strategy not in ("controlled_funnel", "side_odds_pump", "random_gamble") and hero_pool_pts >= 20000) else 1.0
             req_raw = min_ev_odds / dilute
             feeder_total = feeder_pool_pts + rem_opp_feed
@@ -1406,7 +1520,6 @@ class MasterCrossBetEngine:
                 )
 
         # Phase 2: Real-Time Odds Recovery + Profit Aim + Reserve + Fractional Kelly Sizing
-        p_est = float(analysis.get("p_est", 0.56) or 0.56)
         if not low_odds_guard and strategy not in ("controlled_funnel", "side_odds_pump", "random_gamble") and total_mains_stake > 0:
             ev_edge = (p_est * effective_odds) - 1.0
             if ev_edge <= 0.015:
@@ -1450,6 +1563,33 @@ class MasterCrossBetEngine:
                     total_mains_stake = new_stake
                     projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
 
+        # Fix #3: SelfBetGuard — subtract manual Kick bets (e.g. XyroPlayzz) before sending Lead Main
+        manual_hero_pts = int(manual_by_oid.get(hero_id, 0) or 0)
+        manual_opp_pts = int(manual_by_oid.get(feeder_id, 0) or 0)
+        if (manual_hero_pts > 0 or manual_opp_pts > 0) and eligible_mains:
+            lead_alias = eligible_mains[0][0]["alias"]
+            lead_w = eligible_mains[0][0]["worker"]
+            orig_amt = int(main_meta[lead_alias]["amount"])
+            if manual_opp_pts >= 1000:
+                new_amt = 0
+                logger.warning(f"🛑 [SelfBetGuard] {streamer}: XyroPlayzz already bet {manual_opp_pts:,} on opposite side — skipping {lead_alias}!")
+            elif manual_hero_pts > 0:
+                new_amt = max(0, orig_amt - manual_hero_pts)
+                logger.info(f"🛡️ [SelfBetGuard] {streamer}: XyroPlayzz already has {manual_hero_pts:,} on Kick — adjusted {lead_alias} {orig_amt:,} -> {new_amt:,}")
+            else:
+                new_amt = orig_amt
+            if new_amt != orig_amt:
+                total_mains_stake = max(0, total_mains_stake - orig_amt + (new_amt if new_amt >= 10 else 0))
+                if new_amt < 10:
+                    main_meta[lead_alias]["amount"] = 0
+                    main_batches[lead_w] = [it for it in main_batches.get(lead_w, []) if it["alias"] != lead_alias]
+                    eligible_mains = [pair for pair in eligible_mains if pair[0]["alias"] != lead_alias]
+                else:
+                    main_meta[lead_alias]["amount"] = new_amt
+                    for it in main_batches.get(lead_w, []):
+                        if it["alias"] == lead_alias:
+                            it["amount"] = new_amt
+
         capture_ratio = total_mains_stake / max(1, total_mains_stake + hero_pool_pts)
         if eligible_mains:
             lead_al = eligible_mains[0][0]["alias"]
@@ -1480,40 +1620,40 @@ class MasterCrossBetEngine:
             ok_mains: List[Dict[str, Any]] = []
             placed_aliases = set()
             timed_out_aliases = set()
-            for w, items in main_batches.items():
-                dedup_items = []
-                for it in items:
-                    dkey = (pred_id, it["alias"])
-                    if dkey not in self._dispatched_main_keys:
-                        self._dispatched_main_keys.add(dkey)
-                        dedup_items.append(it)
-                    else:
-                        timed_out_aliases.add(it["alias"])
-                if len(self._dispatched_main_keys) > 500:
-                    self._dispatched_main_keys = set(list(self._dispatched_main_keys)[-250:])
-                if not dedup_items:
-                    continue
-
-                results = await w.send_bet_batch(dedup_items)
-                for r in results:
-                    if not isinstance(r, dict):
+            async with self._main_dispatch_lock:
+                for w, items in main_batches.items():
+                    dedup_items = []
+                    for it in items:
+                        dkey = (pred_id, it["alias"])
+                        if dkey not in self._dispatched_main_keys:
+                            self._dispatched_main_keys.add(dkey)
+                            dedup_items.append(it)
+                        else:
+                            timed_out_aliases.add(it["alias"])
+                    if len(self._dispatched_main_keys) > 500:
+                        self._dispatched_main_keys = set(list(self._dispatched_main_keys)[-250:])
+                    if not dedup_items:
                         continue
-                    al = r.get("alias")
-                    if r.get("success"):
-                        placed_aliases.add(al)
-                        amt_used = r.get("amount", main_meta[al]["amount"])
-                        ok_mains.append({
-                            "account": al,
-                            "worker": w.name,
-                            "role": "PRIMARY_HERO_COLLECTOR",
-                            "outcome": hero_title,
-                            "amount": amt_used,
-                            "status": "success",
-                        })
-                    elif r.get("timed_out"):
-                        # Worker timed out on HTTP read, meaning it may still finish placing the bet — NEVER double-fire fallback!
-                        timed_out_aliases.add(al)
-                        logger.warning(f"⏳ [TimeoutGuard] Worker {w.name} timed out for [{al}] on {streamer} — skipping direct fallback to prevent double-bet!")
+
+                    results = await w.send_bet_batch(dedup_items)
+                    for r in results:
+                        if not isinstance(r, dict):
+                            continue
+                        al = r.get("alias")
+                        if r.get("success"):
+                            placed_aliases.add(al)
+                            amt_used = r.get("amount", main_meta[al]["amount"])
+                            ok_mains.append({
+                                "account": al,
+                                "worker": w.name,
+                                "role": "PRIMARY_HERO_COLLECTOR",
+                                "outcome": hero_title,
+                                "amount": amt_used,
+                                "status": "success",
+                            })
+                        elif r.get("timed_out"):
+                            timed_out_aliases.add(al)
+                            logger.warning(f"⏳ [TimeoutGuard] Worker {w.name} timed out for [{al}] on {streamer} — skipping direct fallback to prevent double-bet!")
 
             missed = [
                 h for h, _ in eligible_mains
@@ -1577,11 +1717,18 @@ class MasterCrossBetEngine:
             executed_bets.extend(main_res)
 
         if post_main_feeder_batches and not low_odds_guard:
-            p3_tasks = [dispatch_worker_feeders(w, items) for w, items in post_main_feeder_batches.items()]
-            p3_res = await asyncio.gather(*p3_tasks, return_exceptions=True)
-            for res_list in p3_res:
-                if isinstance(res_list, list):
-                    executed_bets.extend(res_list)
+            # Fix #5: If another channel is simultaneously inflight, skip Miner-2's ~15 feeders so Miner-2 stays clear for Mains
+            multi_inflight = len(self._inflight_streamers) > 1
+            active_post_batches = {
+                w: items for w, items in post_main_feeder_batches.items()
+                if not (multi_inflight and w in main_workers)
+            }
+            if active_post_batches:
+                p3_tasks = [dispatch_worker_feeders(w, items) for w, items in active_post_batches.items()]
+                p3_res = await asyncio.gather(*p3_tasks, return_exceptions=True)
+                for res_list in p3_res:
+                    if isinstance(res_list, list):
+                        executed_bets.extend(res_list)
         elapsed_sec = round(time.time() - t_start, 2)
 
         # Fetch REAL-TIME post-bet Kick odds & pool totals right after dispatch
@@ -1771,14 +1918,14 @@ class MasterCrossBetEngine:
             voters = analysis.get("total_voters", 0)
             strategy = analysis.get("strategy")
 
-            # Timer-first 30s user-wait window: wait ~30s on 60s+ bets for real public users,
-            # leaving ~25-30s for Phase 1 Feeders (<=10s) -> Live Odds Check -> Phase 3 Mains.
+            # Timer-first 35s user-wait window: wait ~35s on 60s+ bets for real public users,
+            # leaving ~25s for Phase 1 Feeders (<=7.5s) -> Live Odds Check -> Phase 3 Mains.
             if duration < 50:
                 late_remaining_trigger = max(16, int(duration * 0.58))
             elif duration <= 75:
-                late_remaining_trigger = max(25, duration - 30)
+                late_remaining_trigger = max(23, duration - 35)
             else:
-                late_remaining_trigger = max(28, min(35, duration - 30))
+                late_remaining_trigger = max(25, min(32, duration - 35))
 
             # Late arrival safeguard (<6s skips/mains; 6-11s skips Phase 1 feeders so Mains still land)
             if remaining < 6:
