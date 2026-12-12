@@ -35,7 +35,7 @@ _SEEDED_STREAMER_PRIORS: Dict[str, Dict[str, Any]] = {
 }
 
 _REWARD_MILESTONES: Dict[str, List[int]] = {
-    "harshkhelraay": [80000, 120000],     # Lock 82k floor -> farm surplus to 120k (2k VP), hard-lock >=120k
+    "harshkhelraay": [120000],            # Direct full-speed chase to 120k (2k VP), hard-lock >=120k
     "hydraflick": [70000],                # 1000 Valorant Points — hard-lock >=70k
     "s8ul_sid": [90000, 180000],          # Lock 92.25k floor -> farm surplus to 180k (1000 gpay), hard-lock >=180k
     "nonstopgaming": [155111, 180333, 300000],
