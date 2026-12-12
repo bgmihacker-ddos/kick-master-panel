@@ -25,7 +25,7 @@ IST_OFFSET = timedelta(hours=5, minutes=30)
 _SEEDED_STREAMER_PRIORS: Dict[str, Dict[str, Any]] = {
     "nonstopgaming": {"seeded_preds": 257, "win_rate": 0.642, "streamer_wins": 10, "streamer_losses": 12},
     "hydraflick": {"seeded_preds": 131, "win_rate": 0.595, "streamer_wins": 17, "streamer_losses": 15},
-    "harshkhelraay": {"seeded_preds": 47, "win_rate": 0.574, "streamer_wins": 9, "streamer_losses": 6},
+    "harshkhelraay": {"seeded_preds": 50, "win_rate": 0.556, "streamer_wins": 10, "streamer_losses": 8},
     "klurge": {"seeded_preds": 33, "win_rate": 0.727, "streamer_wins": 3, "streamer_losses": 7},
     "binks69": {"seeded_preds": 32, "win_rate": 0.594, "streamer_wins": 3, "streamer_losses": 2},
     "soulzeref": {"seeded_preds": 12, "win_rate": 0.333, "streamer_wins": 4, "streamer_losses": 8},
@@ -71,6 +71,27 @@ def _classify_streamer_win_outcome(title: str, outcomes: List[Dict[str, Any]], w
     if winning_outcome_id == lose_out.get("id"):
         return False
     return None
+
+
+def _classify_bet_category(title: str, outcomes: Optional[List[Dict[str, Any]]] = None) -> str:
+    """Categorizes a prediction into side_flip / round_race / stunt_challenge / match_win / other."""
+    t_low = (title or "").strip().lower()
+    if outcomes:
+        has_side = any(
+            bool(set(re.sub(r"[^a-z0-9\s]", "", (o.get("title") or "").lower()).split()) & _SIDE_WORDS)
+            for o in outcomes[:2]
+        )
+        if has_side:
+            return "side_flip"
+    if t_low in ("side", "which side", "attack or defense", "att or def"):
+        return "side_flip"
+    if any(k in t_low for k in ("6/6", "ace", "3k", "4k", "5k", "wwcd", "chicken", "booyah", "top 1", "headshot", "kills")) or (" cd" in f" {t_low}" or t_low.startswith("cd")):
+        return "stunt_challenge"
+    if any(k in t_low for k in ("first to", "rounds", "round")):
+        return "round_race"
+    if any(k in t_low for k in ("win", "match", "winner", "jeetenage", "victory")):
+        return "match_win"
+    return "other"
 
 _REWARD_MILESTONES: Dict[str, List[int]] = {
     "harshkhelraay": [120000],            # Direct full-speed chase to 120k (2k VP), hard-lock >=120k
@@ -170,6 +191,7 @@ class StreamerLearningTracker:
             "live_wins": 0,
             "live_losses": 0,
             "consecutive_losses": 0,
+            "category_stats": {},
             "recent_pred_ts": [],
             "live_hours_ist": {},
             "live_ticks": 0,
@@ -191,6 +213,7 @@ class StreamerLearningTracker:
             entry.setdefault("seeded_preds", _SEEDED_STREAMER_PRIORS[s_name]["seeded_preds"])
             entry.setdefault("all_time_streamer_wins", int(_SEEDED_STREAMER_PRIORS[s_name].get("streamer_wins", 0)))
             entry.setdefault("all_time_streamer_losses", int(_SEEDED_STREAMER_PRIORS[s_name].get("streamer_losses", 0)))
+            entry.setdefault("category_stats", {})
             if entry.get("win_rate") is None:
                 entry["win_rate"] = _SEEDED_STREAMER_PRIORS[s_name]["win_rate"]
 
@@ -244,7 +267,81 @@ class StreamerLearningTracker:
         hours[hr_key] = max(1, int(hours.get(hr_key, 0)))
         self._save(force=True)
 
-    def record_resolution(self, streamer: str, pred_id: str, won: bool):
+    def record_category_outcome(
+        self,
+        streamer: str,
+        pred_id: str,
+        category: str,
+        bot_won: Optional[bool] = None,
+        watcher_won: Optional[bool] = None,
+    ):
+        """Records bot and public-watcher accuracy per prediction category so strategies self-calibrate."""
+        if not pred_id or (bot_won is None and watcher_won is None):
+            return
+        key = streamer.lower()
+        entry = self.data.setdefault(key, self._default_entry(key))
+        cstats = entry.setdefault("category_stats", {})
+        bucket = cstats.setdefault(category or "other", {"bot_wins": 0, "bot_losses": 0, "watcher_wins": 0, "watcher_losses": 0})
+        changed = False
+        if bot_won is not None:
+            bseen = entry.setdefault("_cat_bot_ids", [])
+            if pred_id not in bseen:
+                bseen.append(pred_id)
+                if len(bseen) > 120:
+                    del bseen[:-120]
+                k = "bot_wins" if bot_won else "bot_losses"
+                bucket[k] = int(bucket.get(k, 0)) + 1
+                changed = True
+        if watcher_won is not None:
+            wseen = entry.setdefault("_cat_watch_ids", [])
+            if pred_id not in wseen:
+                wseen.append(pred_id)
+                if len(wseen) > 120:
+                    del wseen[:-120]
+                k = "watcher_wins" if watcher_won else "watcher_losses"
+                bucket[k] = int(bucket.get(k, 0)) + 1
+                changed = True
+        if changed:
+            self._save(force=True)
+
+    def get_category_learning(self, streamer: str, category: str) -> Dict[str, Any]:
+        """Returns Bayesian-smoothed bot/watcher accuracy and self-calibration multiplier for a category."""
+        key = streamer.lower()
+        entry = self.data.get(key) or self._default_entry(key)
+        bucket = (entry.get("category_stats") or {}).get(category or "other", {})
+        bw = int(bucket.get("bot_wins", 0))
+        bl = int(bucket.get("bot_losses", 0))
+        ww = int(bucket.get("watcher_wins", 0))
+        wl = int(bucket.get("watcher_losses", 0))
+        b_n = bw + bl
+        w_n = ww + wl
+        bot_wr = (bw + 3.0 * 0.55) / (b_n + 3.0)
+        watcher_wr = (ww + 3.0 * 0.52) / (w_n + 3.0)
+
+        contrarian_learned = (w_n >= 4 and (ww / w_n) <= 0.35)
+        if b_n >= 3 and (bw / b_n) < 0.38:
+            cat_mult = 0.65
+        elif b_n >= 4 and (bw / b_n) >= 0.68:
+            cat_mult = 1.15
+        else:
+            cat_mult = 1.0
+
+        return {
+            "category": category or "other",
+            "bot_wins": bw,
+            "bot_losses": bl,
+            "bot_n": b_n,
+            "bot_wr": round(bot_wr, 3),
+            "watcher_wins": ww,
+            "watcher_losses": wl,
+            "watcher_n": w_n,
+            "watcher_wr": round(watcher_wr, 3),
+            "cat_mult": cat_mult,
+            "contrarian_learned": contrarian_learned,
+            "tag": f"cat={category} bot={bw}W-{bl}L watch={ww}W-{wl}L",
+        }
+
+    def record_resolution(self, streamer: str, pred_id: str, won: bool, category: Optional[str] = None):
         key = streamer.lower()
         entry = self.data.setdefault(key, self._default_entry(key))
         resolved_ids = entry.setdefault("_resolved_ids", [])
@@ -265,6 +362,8 @@ class StreamerLearningTracker:
         ll = int(entry.get("live_losses", 0))
         if (lw + ll) >= 3:
             entry["win_rate"] = round(lw / (lw + ll), 3)
+        if category:
+            self.record_category_outcome(streamer, pred_id, category, bot_won=won)
         self._save(force=True)
 
     def _sync_today_bucket(self, entry: Dict[str, Any]) -> str:
@@ -303,7 +402,7 @@ class StreamerLearningTracker:
         self._save(force=True)
 
     def get_streamer_form(self, streamer: str) -> Dict[str, Any]:
-        """Combines All-Time win-rate + Today's IST win-rate & streak into a directional streamer performance signal."""
+        """Combines All-Time win-rate + Bayesian-smoothed Today IST form so 1 noisy loss cannot whip-saw bets."""
         key = streamer.lower()
         entry = self.data.get(key) or self._default_entry(key)
         self._sync_today_bucket(entry)
@@ -311,7 +410,8 @@ class StreamerLearningTracker:
         all_w = int(entry.get("all_time_streamer_wins", 0))
         all_l = int(entry.get("all_time_streamer_losses", 0))
         all_tot = all_w + all_l
-        all_wr = (all_w / all_tot) if all_tot > 0 else 0.5
+        # Bayesian prior of 4 balanced games keeps tiny samples realistic
+        all_wr = ((all_w + 2.0) / (all_tot + 4.0)) if all_tot > 0 else 0.50
 
         t_w = int(entry.get("today_streamer_wins", 0))
         t_l = int(entry.get("today_streamer_losses", 0))
@@ -319,11 +419,11 @@ class StreamerLearningTracker:
         t_wr = (t_w / t_tot) if t_tot > 0 else None
         streak = int(entry.get("today_streamer_streak", 0))
 
-        if t_tot >= 3 and t_wr is not None:
-            base_score = 0.70 * t_wr + 0.30 * all_wr
-        elif t_tot >= 1 and t_wr is not None:
-            base_score = 0.45 * t_wr + 0.55 * all_wr
-        elif all_tot >= 5:
+        if t_tot >= 1 and t_wr is not None:
+            # Gradual trust in Today's results: 1 game=25%, 2 games=40%, 3 games=50%, 6+=65%
+            today_weight = min(0.65, t_tot / (t_tot + 3.0))
+            base_score = today_weight * t_wr + (1.0 - today_weight) * all_wr
+        elif all_tot >= 4:
             base_score = all_wr
         else:
             base_score = 0.50
@@ -345,9 +445,11 @@ class StreamerLearningTracker:
         return {
             "all_time_wins": all_w,
             "all_time_losses": all_l,
+            "all_games": all_tot,
             "all_time_wr": round(all_wr, 3),
             "today_wins": t_w,
             "today_losses": t_l,
+            "today_games": t_tot,
             "today_wr": round(t_wr, 3) if t_wr is not None else None,
             "today_streak": streak,
             "form_score": form_score,
@@ -388,8 +490,10 @@ class StreamerLearningTracker:
 
         consec_losses = int(entry.get("consecutive_losses", 0))
         loss_brake_active = consec_losses >= 2
-        if loss_brake_active:
-            bet_multiplier = round(min(bet_multiplier * 0.50, 0.60), 2)
+        if consec_losses >= 3:
+            bet_multiplier = round(min(bet_multiplier * 0.35, 0.45), 2)
+        elif consec_losses == 2:
+            bet_multiplier = round(min(bet_multiplier * 0.55, 0.60), 2)
 
         hours_map = entry.get("live_hours_ist", {})
         peak_hours_ist = [
@@ -409,6 +513,7 @@ class StreamerLearningTracker:
             "seeded_preds": seeded,
             "win_rate": win_rate,
             "streamer_form": self.get_streamer_form(key),
+            "category_stats": entry.get("category_stats", {}),
             "peak_hours_ist": peak_hours_ist,
             "last_pred_utc": entry.get("last_pred_utc"),
             "last_live_utc": entry.get("last_live_utc"),
@@ -451,6 +556,7 @@ class MasterCrossBetEngine:
 
         self.processed_predictions = set()
         self.first_seen_predictions: Dict[str, float] = {}
+        self._pred_watcher_picks: Dict[str, Dict[str, str]] = {}
         self._recently_live_preds: Dict[str, float] = {}
         self._pending_resolutions: Dict[str, Dict[str, Any]] = {}
         self._inflight_streamers: set = set()
@@ -599,14 +705,17 @@ class MasterCrossBetEngine:
         total_voters: int,
         total_points: int,
         form: Dict[str, Any],
+        cat_learn: Optional[Dict[str, Any]] = None,
     ):
-        """Combines All-Time + Today IST streamer form with weighted watcher money."""
+        """Combines All-Time + Bayesian Today IST form, weighted watcher money, and per-category calibration."""
+        cat_learn = cat_learn or {}
+        cat_mult = float(cat_learn.get("cat_mult", 1.0) or 1.0)
         watcher_top, watcher_other, w_strategy, consensus_pct, watcher_pts_edge = self._resolve_standard_prediction(
             outcomes, total_voters, total_points
         )
 
         # Map-side flips (e.g. Side: Attack vs Defense): pick the lighter public pool side,
-        # bet 10k per eligible Main, and pump the opposite side with feeders for 5x-10x odds.
+        # bet up to 10k per eligible Main, and pump the opposite side with feeders for 5x-10x odds.
         title_low = (title or "").strip().lower()
         has_side_words = any(
             bool(set(re.sub(r"[^a-z0-9\s]", "", (o.get("title") or "").lower()).split()) & _SIDE_WORDS)
@@ -620,34 +729,69 @@ class MasterCrossBetEngine:
                     o.get("vote_count", 0) or o.get("voters_count", 0) or 0,
                 ),
             )
-            return lower_pool, higher_pool, "side_odds_pump", 50.0, "SIDE_ODDS_PUMP", 1.0
+            return lower_pool, higher_pool, "side_odds_pump", 50.0, "SIDE_ODDS_PUMP", 1.0, watcher_pts_edge, None
 
         win_out, lose_out = _map_outcomes_by_streamer_result(title, outcomes)
         if not (win_out and lose_out):
-            return watcher_top, watcher_other, w_strategy, consensus_pct, "WATCHER_MONEY_ONLY", 1.0
+            return watcher_top, watcher_other, w_strategy, consensus_pct, "WATCHER_MONEY_ONLY", round(cat_mult, 2), watcher_pts_edge, None
 
         form_favored = form.get("favored_result", "NEUTRAL")
         form_out = win_out if form_favored == "STREAMER_WIN" else (lose_out if form_favored == "STREAMER_LOSE" else None)
         today_games = int(form.get("today_wins", 0)) + int(form.get("today_losses", 0))
         all_games = int(form.get("all_time_wins", 0)) + int(form.get("all_time_losses", 0))
         form_score = float(form.get("form_score", 0.5))
-        strong_form = (form_score <= 0.38 or form_score >= 0.64) and (today_games >= 2 or all_games >= 8)
+        # Require at least 2 today games or 12+ historical games before letting form override money
+        strong_form = (form_score <= 0.38 or form_score >= 0.64) and (today_games >= 2 or all_games >= 12)
 
         if form_out is not None and form_out.get("id") == watcher_top.get("id"):
             strat = "consensus_funnel" if (w_strategy == "consensus_funnel" or total_voters >= 4 or strong_form) else w_strategy
-            return watcher_top, watcher_other, strat, max(consensus_pct, 60.0), "CONFLUENCE_AGREE", 1.35
+            base_conf = 1.35 if (today_games >= 3 and (form_score >= 0.62 or form_score <= 0.38)) else (1.25 if today_games >= 2 else 1.15)
+            mult = round(min(1.40, max(0.55, base_conf * cat_mult)), 2)
+            return watcher_top, watcher_other, strat, max(consensus_pct, 60.0), "CONFLUENCE_AGREE", mult, watcher_pts_edge, True
 
         if form_out is not None and form_out.get("id") != watcher_top.get("id"):
             if strong_form and watcher_pts_edge < 65.0:
                 other = lose_out if form_out.get("id") == win_out.get("id") else win_out
                 form_conf = round(max(form_score, 1.0 - form_score) * 100.0, 1)
-                return form_out, other, "consensus_funnel", max(58.0, form_conf), "FORM_OVERRIDE", 0.85
+                return form_out, other, "consensus_funnel", max(58.0, form_conf), "FORM_OVERRIDE", round(0.85 * cat_mult, 2), watcher_pts_edge, True
             if watcher_pts_edge >= 65.0 and total_voters >= 8:
-                mult = 0.75 if strong_form else 0.85
-                return watcher_top, watcher_other, w_strategy, consensus_pct, "WATCHER_MONEY_LEAD", mult
-            return watcher_top, watcher_other, w_strategy, consensus_pct, "CONFLICT_CAUTIOUS", 0.75
+                mult = round((0.75 if strong_form else 0.85) * cat_mult, 2)
+                return watcher_top, watcher_other, w_strategy, consensus_pct, "WATCHER_MONEY_LEAD", mult, watcher_pts_edge, False
+            return watcher_top, watcher_other, w_strategy, consensus_pct, "CONFLICT_CAUTIOUS", round(0.75 * cat_mult, 2), watcher_pts_edge, False
 
-        return watcher_top, watcher_other, w_strategy, consensus_pct, "WATCHER_LEAD", 1.0
+        return watcher_top, watcher_other, w_strategy, consensus_pct, "WATCHER_LEAD", round(cat_mult, 2), watcher_pts_edge, None
+
+    def _estimate_hero_win_prob(
+        self,
+        strategy: str,
+        form: Dict[str, Any],
+        form_aligned: Optional[bool],
+        cat_learn: Dict[str, Any],
+        watcher_pts_edge: float,
+    ) -> float:
+        """Estimates calibrated Hero win probability p_est for Kelly sizing."""
+        if strategy == "controlled_funnel":
+            return 0.82
+        if strategy in ("side_odds_pump", "random_gamble"):
+            return 0.50
+        if strategy == "statistical_edge":
+            p_base = 0.65
+        elif strategy == "consensus_funnel":
+            p_base = 0.55 + min(0.05, max(0.0, (watcher_pts_edge - 55.0) * 0.0025))
+        elif strategy == "contrarian_funnel":
+            p_base = 0.57
+        else:
+            p_base = 0.51
+
+        today_g = int(form.get("today_games", form.get("today_wins", 0) + form.get("today_losses", 0)))
+        if form_aligned is True:
+            p_base += 0.05 * min(1.0, (today_g + 1) / 3.0)
+        elif form_aligned is False:
+            p_base -= 0.05
+
+        bot_wr = float(cat_learn.get("bot_wr", 0.55))
+        p_base += (bot_wr - 0.55) * 0.35
+        return round(max(0.40, min(0.72, p_base)), 3)
 
     def analyze_prediction(self, pred: Dict[str, Any], streamer: str) -> Optional[Dict[str, Any]]:
         outcomes = pred.get("outcomes", [])
@@ -663,9 +807,21 @@ class MasterCrossBetEngine:
         controlled_set = {s.lower() for s in self.config.get("controlled_streamers", [])}
         is_controlled = (streamer_lower in controlled_set)
 
+        category = _classify_bet_category(title, outcomes)
         form = self.learning_tracker.get_streamer_form(streamer)
+        cat_learn = self.learning_tracker.get_category_learning(streamer, category)
         confluence_mode = "STANDARD"
         confluence_mult = 1.0
+        watcher_pts_edge = 50.0
+        form_aligned: Optional[bool] = None
+
+        # Snapshot pre-feeder public watcher choice so future RESOLVED outcomes train watcher accuracy cleanly
+        pred_id = pred.get("id")
+        if pred_id and pred_id not in self.processed_predictions and total_voters >= 4:
+            w_top, _, _, _, _ = self._resolve_standard_prediction(outcomes, total_voters, total_points)
+            self._pred_watcher_picks[pred_id] = {"watcher_outcome_id": w_top.get("id"), "category": category}
+            if len(self._pred_watcher_picks) > 250:
+                self._pred_watcher_picks = dict(list(self._pred_watcher_picks.items())[-125:])
 
         br_val_streamers = ["soulaman", "s8ul_sid", "binks69", "nonstopgaming", "mortal", "hydraflick", "harshkhelraay", "klurge", "pinkcess"]
         stunt_kws = ["chicken", "wwcd", "booyah", "6/6", "#1", "ace", "3k", "4k", "5k", "headshot", "top 1"]
@@ -708,9 +864,10 @@ class MasterCrossBetEngine:
                 strategy = "statistical_edge"
                 consensus_pct = 80.0
                 confluence_mode = "STUNT_FADE"
+                confluence_mult = float(cat_learn.get("cat_mult", 1.0) or 1.0)
             else:
-                hero_outcome, feeder_outcome, strategy, consensus_pct, confluence_mode, confluence_mult = self._resolve_streamer_confluence(
-                    streamer, title, outcomes, total_voters, total_points, form
+                hero_outcome, feeder_outcome, strategy, consensus_pct, confluence_mode, confluence_mult, watcher_pts_edge, form_aligned = self._resolve_streamer_confluence(
+                    streamer, title, outcomes, total_voters, total_points, form, cat_learn
                 )
 
         elif "8bit_goldy" in streamer_lower and any(kw in title_lower for kw in ["bank", "heist", "robbery", "sandy", "cop", "pd"]):
@@ -729,33 +886,35 @@ class MasterCrossBetEngine:
                 consensus_pct = 75.0
                 confluence_mode = "STATISTICAL_EDGE"
             else:
-                hero_outcome, feeder_outcome, strategy, consensus_pct, confluence_mode, confluence_mult = self._resolve_streamer_confluence(
-                    streamer, title, outcomes, total_voters, total_points, form
+                hero_outcome, feeder_outcome, strategy, consensus_pct, confluence_mode, confluence_mult, watcher_pts_edge, form_aligned = self._resolve_streamer_confluence(
+                    streamer, title, outcomes, total_voters, total_points, form, cat_learn
                 )
 
         elif streamer_lower == "sherlock" or any(kw in title_lower for kw in ["coin", "flip", "heads", "tails", "bo3", "dice", "roll", "odd", "even", "aa", "bb", "lower side", "higher side"]):
-            hero_outcome, feeder_outcome, _, _, _ = self._resolve_standard_prediction(outcomes, total_voters, total_points)
+            hero_outcome, feeder_outcome, _, _, watcher_pts_edge = self._resolve_standard_prediction(outcomes, total_voters, total_points)
             strategy = "random_gamble"
             consensus_pct = 50.0
             confluence_mode = "RANDOM_GAMBLE"
             confluence_mult = 0.65
 
         else:
-            hero_outcome, feeder_outcome, strategy, consensus_pct, confluence_mode, confluence_mult = self._resolve_streamer_confluence(
-                streamer, title, outcomes, total_voters, total_points, form
+            hero_outcome, feeder_outcome, strategy, consensus_pct, confluence_mode, confluence_mult, watcher_pts_edge, form_aligned = self._resolve_streamer_confluence(
+                streamer, title, outcomes, total_voters, total_points, form, cat_learn
             )
 
-        # Contrarian fade on soulzeref when watcher consensus (54-75%) leads & form did not already fade
+        # Contrarian fade: auto-learned weak watcher categories OR soulzeref historical fade
+        auto_contrarian = bool(cat_learn.get("contrarian_learned")) or streamer_lower == "soulzeref"
         if (
-            streamer_lower == "soulzeref"
+            auto_contrarian
             and strategy == "consensus_funnel"
             and consensus_pct <= 75.0
             and confluence_mode in ("WATCHER_LEAD", "WATCHER_MONEY_LEAD", "WATCHER_MONEY_ONLY")
         ):
             hero_outcome, feeder_outcome = feeder_outcome, hero_outcome
             strategy = "contrarian_funnel"
-            confluence_mode = "CONTRARIAN_FADE"
+            confluence_mode = "LEARNED_CONTRARIAN" if cat_learn.get("contrarian_learned") else "CONTRARIAN_FADE"
 
+        p_est = self._estimate_hero_win_prob(strategy, form, form_aligned, cat_learn, watcher_pts_edge)
         odds_0 = float(hero_outcome.get("return_rate", 0) or hero_outcome.get("multiplier", 0) or 1.0)
         odds_1 = float(feeder_outcome.get("return_rate", 0) or feeder_outcome.get("multiplier", 0) or 1.0)
         hero_pool_pts = int(hero_outcome.get("total_vote_amount", 0) or 0)
@@ -765,9 +924,12 @@ class MasterCrossBetEngine:
             "prediction_id": pred["id"],
             "title": pred.get("title", ""),
             "streamer": streamer,
+            "category": category,
             "strategy": strategy,
             "confluence_mode": confluence_mode,
             "confluence_mult": confluence_mult,
+            "p_est": p_est,
+            "cat_learn_tag": cat_learn.get("tag", ""),
             "streamer_form_tag": form["tag"],
             "streamer_form": form,
             "hero_outcome_id": hero_outcome.get("id"),
@@ -943,8 +1105,9 @@ class MasterCrossBetEngine:
                 # 50/50 Coin Flip / Dice: strict capital preservation
                 amt = max(10, min(150, int(balance * 0.03)))
             elif strategy == "side_odds_pump":
-                # Side Flip 5x-10x Mode: bet 10,000 per eligible Main while Feeders inflate opposite pool
-                base_side = min(balance, 10000)
+                # Side Flip 5x-10x Mode: bet up to 10,000 per Main, capping at 25% of bankroll while rebuilding (<40k)
+                bankroll_side_cap = max(4000, int(balance * 0.25)) if balance >= 4000 else balance
+                base_side = min(balance, 10000, bankroll_side_cap)
                 if surplus_cap is not None:
                     base_side = min(base_side, surplus_cap)
                 amt = max(10, base_side)
@@ -984,7 +1147,7 @@ class MasterCrossBetEngine:
                 "outcome_id": hero_id,
                 "amount": amt,
             })
-            main_meta[h_alias] = {"worker": w, "amount": amt, "rank": rank_idx + 1, "surplus_cap": surplus_cap}
+            main_meta[h_alias] = {"worker": w, "amount": amt, "rank": rank_idx + 1, "surplus_cap": surplus_cap, "balance": balance}
             total_mains_stake += amt
 
         # Estimate Pool Capture & Projected Odds Guard BEFORE committing large Main stakes (exact per-side split math)
@@ -1118,6 +1281,49 @@ class MasterCrossBetEngine:
                     f"— capping Mains <= 100 pts to prevent -EV bleed!"
                 )
 
+        # 1b. Self-Calibrated Fractional Kelly Sizing (prevents large bets into thin -EV chalk like 1.43x)
+        p_est = float(analysis.get("p_est", 0.56) or 0.56)
+        if not low_odds_guard and strategy not in ("controlled_funnel", "side_odds_pump", "random_gamble") and total_mains_stake > 0:
+            ev_edge = (p_est * projected_odds) - 1.0
+            if ev_edge <= 0.015:
+                low_odds_guard = True
+                total_mains_stake = 0
+                for w, items in main_batches.items():
+                    for it in items:
+                        it["amount"] = min(it["amount"], 200)
+                        main_meta[it["alias"]]["amount"] = it["amount"]
+                        total_mains_stake += it["amount"]
+                logger.warning(
+                    f"🧠 [KellyGuard] {streamer} '{analysis.get('title')}' p_est={p_est:.2f} @ {projected_odds:.2f}x "
+                    f"(EV={ev_edge*100:+.1f}%) — cutting Mains <= 200 pts!"
+                )
+            else:
+                kelly_full = ev_edge / max(0.25, projected_odds - 1.0)
+                kelly_pct = max(0.03, 0.45 * kelly_full)
+                prev_stake = total_mains_stake
+                new_stake = 0
+                for w, items in main_batches.items():
+                    for it in items:
+                        bal = int(main_meta[it["alias"]].get("balance", 0) or 0)
+                        if bal >= 3000:
+                            max_bank_pct = min(0.18 if bal < 45000 else 0.24, kelly_pct)
+                            k_cap = max(250, int(bal * max_bank_pct))
+                            if it["amount"] > k_cap:
+                                it["amount"] = k_cap
+                                main_meta[it["alias"]]["amount"] = k_cap
+                        new_stake += it["amount"]
+                if new_stake < prev_stake:
+                    total_mains_stake = new_stake
+                    capture_ratio = total_mains_stake / max(1, total_mains_stake + hero_pool_pts)
+                    planned_feeders, est_hero_feed, est_opp_feed = _plan_feeder_orders(total_mains_stake, capture_ratio)
+                    hero_den = max(1, hero_pool_pts + total_mains_stake + est_hero_feed)
+                    total_est_pool = hero_den + feeder_pool_pts + est_opp_feed
+                    projected_odds = (total_est_pool / hero_den) if total_est_pool > 0 else projected_odds
+                    logger.info(
+                        f"🧠 [KellyTrim] {streamer} p_est={p_est:.2f} @ {projected_odds:.2f}x (EV={ev_edge*100:+.1f}%, "
+                        f"k={kelly_pct*100:.1f}%) adjusted Mains {prev_stake:,} -> {total_mains_stake:,}"
+                    )
+
         # 1. Dispatch Tiered Main Collectors (First 8 Accounts)
         async def dispatch_main_collectors() -> List[Dict[str, Any]]:
             if not eligible_mains:
@@ -1125,7 +1331,7 @@ class MasterCrossBetEngine:
 
             solo_tag = f" | SOLO_FINISH→{solo_finish_target:,}" if solo_finish_target else ""
             brake_tag = " | LOSS_BRAKE" if freq_profile.get("loss_brake_active") else ""
-            conf_tag = f" | {confluence_mode} x{confluence_mult:.2f}" + (f" [{form_tag}]" if form_tag else "")
+            conf_tag = f" | {confluence_mode} x{confluence_mult:.2f} p={p_est:.2f}" + (f" [{form_tag}]" if form_tag else "")
             logger.info(
                 f"🏆 Main Collector Group ({len(eligible_mains)}/{len(hero_accs)} on {streamer} | "
                 f"freq={freq_tier} {freq_profile['preds_per_hour']}/hr x{freq_mult}{solo_tag}{brake_tag}{conf_tag} | mains_stake={total_mains_stake:,}): "
@@ -1330,6 +1536,7 @@ class MasterCrossBetEngine:
                 "pred_id": pred_id,
                 "hero_outcome_id": hero_id,
                 "strategy": strategy,
+                "category": analysis.get("category", "other"),
                 "title": analysis.get("title", ""),
             }
 
@@ -1339,7 +1546,7 @@ class MasterCrossBetEngine:
         )
 
     def _check_resolved_prediction(self, raw_p: Any, streamer: str):
-        """Records every RESOLVED streamer result for All-Time/Today form and updates pending bet streaks."""
+        """Records every RESOLVED streamer result + watcher accuracy for self-learning and updates pending bet streaks."""
         if not isinstance(raw_p, dict):
             return
         pred = raw_p.get("prediction") or raw_p.get("data", {}).get("prediction") or raw_p
@@ -1349,13 +1556,23 @@ class MasterCrossBetEngine:
         state = (pred.get("state") or pred.get("status") or "").upper()
         pred_id = pred.get("id")
         if state == "RESOLVED" and pred.get("winning_outcome_id") and pred_id:
+            win_oid = pred["winning_outcome_id"]
             streamer_won = _classify_streamer_win_outcome(
                 pred.get("title", ""),
                 pred.get("outcomes") or [],
-                pred["winning_outcome_id"],
+                win_oid,
             )
             if streamer_won is not None:
                 self.learning_tracker.record_streamer_game_result(streamer, pred_id, streamer_won)
+            # Also learn whether pre-feeder public watcher money was right or wrong in this category
+            snap = self._pred_watcher_picks.pop(pred_id, None)
+            if snap and snap.get("watcher_outcome_id"):
+                self.learning_tracker.record_category_outcome(
+                    streamer,
+                    pred_id,
+                    snap.get("category", "other"),
+                    watcher_won=(win_oid == snap["watcher_outcome_id"]),
+                )
 
         pending = self._pending_resolutions.get(streamer.lower())
         if not pending or pred_id != pending["pred_id"]:
@@ -1371,7 +1588,7 @@ class MasterCrossBetEngine:
                 self.active_prediction["hero_odds"] = round(tot_real / h_real, 2)
         if state == "RESOLVED" and pred.get("winning_outcome_id"):
             won = (pred.get("winning_outcome_id") == pending["hero_outcome_id"])
-            self.learning_tracker.record_resolution(streamer, pred_id, won=won)
+            self.learning_tracker.record_resolution(streamer, pred_id, won=won, category=pending.get("category"))
             self._pending_resolutions.pop(streamer.lower(), None)
             tag = "✅ WON" if won else "❌ LOST"
             logger.info(f"{tag} [Result] {streamer} '{pending['title']}' [{pending['strategy']}]")

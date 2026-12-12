@@ -12,7 +12,8 @@
     "last_pred_utc": null,
     "last_live_utc": null,
     "all_time_streamer_wins": 10,
-    "all_time_streamer_losses": 12
+    "all_time_streamer_losses": 12,
+    "category_stats": {}
   },
   "hydraflick": {
     "seeded_preds": 131,
@@ -27,12 +28,14 @@
     "last_pred_utc": null,
     "last_live_utc": null,
     "all_time_streamer_wins": 17,
-    "all_time_streamer_losses": 15
+    "all_time_streamer_losses": 15,
+    "category_stats": {}
   },
   "harshkhelraay": {
-    "seeded_preds": 47,
-    "win_rate": 0.574,
-    "live_preds_seen": 0,
+    "seeded_preds": 50,
+    "win_rate": 0.556,
+    "all_time_streamer_wins": 9,
+    "all_time_streamer_losses": 6,
     "live_wins": 0,
     "live_losses": 0,
     "consecutive_losses": 0,
@@ -41,8 +44,7 @@
     "live_ticks": 0,
     "last_pred_utc": null,
     "last_live_utc": null,
-    "all_time_streamer_wins": 9,
-    "all_time_streamer_losses": 6
+    "category_stats": {}
   },
   "klurge": {
     "seeded_preds": 33,
@@ -57,7 +59,8 @@
     "last_pred_utc": null,
     "last_live_utc": null,
     "all_time_streamer_wins": 3,
-    "all_time_streamer_losses": 7
+    "all_time_streamer_losses": 7,
+    "category_stats": {}
   },
   "binks69": {
     "seeded_preds": 32,
@@ -72,7 +75,8 @@
     "last_pred_utc": null,
     "last_live_utc": null,
     "all_time_streamer_wins": 3,
-    "all_time_streamer_losses": 2
+    "all_time_streamer_losses": 2,
+    "category_stats": {}
   },
   "soulzeref": {
     "seeded_preds": 12,
@@ -87,7 +91,8 @@
     "last_pred_utc": null,
     "last_live_utc": null,
     "all_time_streamer_wins": 4,
-    "all_time_streamer_losses": 8
+    "all_time_streamer_losses": 8,
+    "category_stats": {}
   },
   "pinkcess": {
     "seeded_preds": 9,
@@ -102,7 +107,8 @@
     "last_pred_utc": null,
     "last_live_utc": null,
     "all_time_streamer_wins": 0,
-    "all_time_streamer_losses": 2
+    "all_time_streamer_losses": 2,
+    "category_stats": {}
   },
   "soulaman": {
     "seeded_preds": 5,
@@ -117,7 +123,8 @@
     "last_pred_utc": null,
     "last_live_utc": null,
     "all_time_streamer_wins": 1,
-    "all_time_streamer_losses": 0
+    "all_time_streamer_losses": 0,
+    "category_stats": {}
   },
   "s8ul_sid": {
     "seeded_preds": 5,
@@ -132,6 +139,7 @@
     "last_pred_utc": null,
     "last_live_utc": null,
     "all_time_streamer_wins": 0,
-    "all_time_streamer_losses": 1
+    "all_time_streamer_losses": 1,
+    "category_stats": {}
   }
 }
