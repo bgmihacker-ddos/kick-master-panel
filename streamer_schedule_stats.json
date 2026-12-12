@@ -34,8 +34,9 @@
   "harshkhelraay": {
     "seeded_preds": 50,
     "win_rate": 0.556,
-    "all_time_streamer_wins": 9,
-    "all_time_streamer_losses": 6,
+    "all_time_streamer_wins": 10,
+    "all_time_streamer_losses": 8,
+    "peak_balance": 61581,
     "live_wins": 0,
     "live_losses": 0,
     "consecutive_losses": 0,
