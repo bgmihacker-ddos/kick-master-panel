@@ -104,6 +104,11 @@ _REWARD_MILESTONES: Dict[str, List[int]] = {
     "binks69": [500000],                  # VP — hard-lock >=500k
 }
 
+# Notify-only checkpoints (alerts Telegram without locking/stopping the chase toward _REWARD_MILESTONES)
+_NOTIFY_MILESTONES: Dict[str, List[int]] = {
+    "harshkhelraay": [80000],
+}
+
 
 def _next_reward_target(streamer: str, balance: int) -> Optional[int]:
     for m in sorted(_REWARD_MILESTONES.get(streamer.lower(), [])):
@@ -366,7 +371,7 @@ class StreamerLearningTracker:
             "tag": f"cat={category} bot={bw}W-{bl}L watch={ww}W-{wl}L",
         }
 
-    def record_resolution(self, streamer: str, pred_id: str, won: bool, category: Optional[str] = None):
+    def record_resolution(self, streamer: str, pred_id: str, won: bool, category: Optional[str] = None, stake_amount: int = 0):
         key = streamer.lower()
         entry = self.data.setdefault(key, self._default_entry(key))
         resolved_ids = entry.setdefault("_resolved_ids", [])
@@ -381,7 +386,9 @@ class StreamerLearningTracker:
             entry["consecutive_losses"] = 0
         else:
             entry["live_losses"] = int(entry.get("live_losses", 0)) + 1
-            entry["consecutive_losses"] = int(entry.get("consecutive_losses", 0)) + 1
+            # Ignore tiny dust probes (<500 pts) so they never falsely trigger LOSS_BRAKE
+            if stake_amount >= 500 or stake_amount == 0:
+                entry["consecutive_losses"] = int(entry.get("consecutive_losses", 0)) + 1
 
         lw = int(entry.get("live_wins", 0))
         ll = int(entry.get("live_losses", 0))
@@ -592,6 +599,9 @@ class MasterCrossBetEngine:
             if isinstance(v, dict) and v.get("username"):
                 extra_hero_users.add(str(v["username"]).lower())
         self._self_main_usernames = {"xyroplayzz"} | extra_hero_users
+        self._milestone_notified: Dict[str, float] = {}
+        self.tg_bot_token = self.config.get("tg_bot_token", "9139027889:AAFqdc3lsAYDH-9MEByjZlIdR6-KGbaBRhw")
+        self.tg_chat_id = self.config.get("tg_chat_id", "6181084198")
         self._last_429_warn: float = 0.0
         self._thread_local = threading.local()
         self.active_prediction: Optional[Dict[str, Any]] = None
@@ -651,6 +661,44 @@ class MasterCrossBetEngine:
         except Exception as e:
             logger.debug(f"[MasterCrossBet] Live points lookup failed for {streamer}: {e}")
         return None
+
+    def _send_milestone_telegram(self, streamer: str, alias: str, milestone: int, balance: int):
+        """Sends an instant notify-only Telegram alert when a checkpoint (e.g. 80k on harshkhelraay) is reached."""
+        if not self.tg_bot_token or not self.tg_chat_id:
+            return
+        import urllib.request
+        targets = _REWARD_MILESTONES.get(streamer.lower(), [])
+        top_target = targets[-1] if targets else milestone
+        text = (
+            f"🔔 *MILESTONE REACHED (Still Chasing {top_target:,})!*\n\n"
+            f"👑 *Account:* `{alias}`\n"
+            f"📺 *Streamer:* `{streamer}`\n"
+            f"💰 *Checkpoint Hit:* {milestone:,} Points (`1K VP Ready`)\n"
+            f"💳 *Current Balance:* {balance:,} Points\n"
+            f"🎯 *Auto-Chase Active:* Continuing toward `{top_target:,}` without locking."
+        )
+        try:
+            url = f"https://api.telegram.org/bot{self.tg_bot_token}/sendMessage"
+            payload = json.dumps({"chat_id": self.tg_chat_id, "text": text, "parse_mode": "Markdown"}).encode("utf-8")
+            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5):
+                logger.success(f"📱 [MilestoneNotify] Sent Telegram alert: {alias} hit {milestone:,} on {streamer} (bal={balance:,})")
+        except Exception as e:
+            logger.debug(f"[MilestoneNotify] Telegram send error: {e}")
+
+    def check_notify_milestones(self, streamer: str, alias: str, balance: int) -> List[int]:
+        """Checks notify-only checkpoints (e.g. 80k on Harsh while chasing 120k) and fires once per 12h."""
+        triggered = []
+        now = time.time()
+        for cp in _NOTIFY_MILESTONES.get(streamer.lower(), []):
+            if balance >= cp:
+                nkey = f"{streamer.lower()}:{alias}:{cp}"
+                last_ts = self._milestone_notified.get(nkey, 0)
+                if (now - last_ts) >= 43200:
+                    self._milestone_notified[nkey] = now
+                    triggered.append(cp)
+                    self._send_milestone_telegram(streamer, alias, cp, balance)
+        return triggered
 
     def parse_prediction(self, raw_data: Any) -> Optional[Dict[str, Any]]:
         if not raw_data:
@@ -1062,9 +1110,16 @@ class MasterCrossBetEngine:
         min_milestone = milestones[0] if milestones else 0
         live_pred_task = asyncio.to_thread(self.fetch_streamer_prediction, streamer)
 
+        notify_cps = sorted(_NOTIFY_MILESTONES.get(streamer.lower(), []))
+        min_notify = notify_cps[0] if notify_cps else 0
         near_mains = []
-        if min_milestone > 0 and hero_accs:
-            near_threshold = int(min_milestone * 0.65)
+        if (min_milestone > 0 or min_notify > 0) and hero_accs:
+            thresholds = []
+            if min_milestone > 0:
+                thresholds.append(int(min_milestone * 0.65))
+            if min_notify > 0:
+                thresholds.append(max(1000, min_notify - 3000))
+            near_threshold = min(thresholds)
             near_mains = [h for h in hero_accs if h.get("actual_pts", 0) >= near_threshold]
 
         async def _refresh_main(h_obj: Dict[str, Any]):
@@ -1124,6 +1179,8 @@ class MasterCrossBetEngine:
         locked_mains = []
         for h in hero_accs:
             bal = h.get("actual_pts", 0)
+            if bal >= 10:
+                self.check_notify_milestones(streamer, h["alias"], bal)
             if bal < 10:
                 continue
             surplus = _reward_lock_surplus(streamer, bal)
@@ -1484,17 +1541,14 @@ class MasterCrossBetEngine:
 
         if low_odds_guard and total_mains_stake > 0:
             total_mains_stake = 0
-            for w, items in main_batches.items():
-                for it in items:
-                    it["amount"] = min(it["amount"], 200)
-                    main_meta[it["alias"]]["amount"] = it["amount"]
-                    total_mains_stake += it["amount"]
+            main_batches = {}
+            eligible_mains = []
         elif hero_pool_pts > 0 and effective_odds < min_ev_odds and total_mains_stake > 0:
             dilute = 0.92 if (strategy not in ("controlled_funnel", "side_odds_pump", "random_gamble") and hero_pool_pts >= 20000) else 1.0
             req_raw = min_ev_odds / dilute
             feeder_total = feeder_pool_pts + rem_opp_feed
             max_ev_mains = int(feeder_total / max(0.05, req_raw - 1.0)) - (hero_pool_pts + rem_hero_feed)
-            if max_ev_mains >= 500 and total_mains_stake > max_ev_mains:
+            if max_ev_mains >= 1000 and total_mains_stake > max_ev_mains:
                 scale = max_ev_mains / total_mains_stake
                 total_mains_stake = 0
                 for w, items in main_batches.items():
@@ -1509,30 +1563,24 @@ class MasterCrossBetEngine:
             else:
                 low_odds_guard = True
                 total_mains_stake = 0
-                for w, items in main_batches.items():
-                    for it in items:
-                        it["amount"] = min(it["amount"], 100)
-                        main_meta[it["alias"]]["amount"] = it["amount"]
-                        total_mains_stake += it["amount"]
+                main_batches = {}
+                eligible_mains = []
                 logger.warning(
-                    f"🛑 [LowOddsGuard] {streamer} '{analysis.get('title')}' eff_odds={effective_odds:.2f}x < {min_ev_odds:.2f}x "
-                    f"— capping Mains <= 100 pts to prevent -EV bleed!"
+                    f"⏭️ [LowOddsSkip] {streamer} '{analysis.get('title')}' eff_odds={effective_odds:.2f}x < {min_ev_odds:.2f}x "
+                    f"— skipping bet completely (no tiny bets)!"
                 )
 
-        # Phase 2: Real-Time Odds Recovery + Profit Aim + Reserve + Fractional Kelly Sizing
+        # Phase 2: Real-Time Odds Recovery + Profit Aim + Reserve + Fractional Kelly Sizing (skip tiny <1k or thin <=2.5% EV bets)
         if not low_odds_guard and strategy not in ("controlled_funnel", "side_odds_pump", "random_gamble") and total_mains_stake > 0:
             ev_edge = (p_est * effective_odds) - 1.0
-            if ev_edge <= 0.015:
+            if ev_edge <= 0.025:
                 low_odds_guard = True
                 total_mains_stake = 0
-                for w, items in main_batches.items():
-                    for it in items:
-                        it["amount"] = min(it["amount"], 200)
-                        main_meta[it["alias"]]["amount"] = it["amount"]
-                        total_mains_stake += it["amount"]
+                main_batches = {}
+                eligible_mains = []
                 logger.warning(
-                    f"🧠 [KellyGuard] {streamer} '{analysis.get('title')}' p_est={p_est:.2f} @ eff={effective_odds:.2f}x (raw={projected_odds:.2f}x, "
-                    f"EV={ev_edge*100:+.1f}%) — cutting Mains <= 200 pts!"
+                    f"⏭️ [KellySkip] {streamer} '{analysis.get('title')}' p_est={p_est:.2f} @ eff={effective_odds:.2f}x (raw={projected_odds:.2f}x, "
+                    f"EV={ev_edge*100:+.1f}%) — skipping bet completely (no tiny bets)!"
                 )
             else:
                 kelly_full = ev_edge / max(0.25, effective_odds - 1.0)
@@ -1548,12 +1596,12 @@ class MasterCrossBetEngine:
                                 max_bank_pct = 0.16 if strong_recovery_spot else 0.13
                             else:
                                 max_bank_pct = 0.18 if bal < 45000 else 0.24
-                            kelly_cap = max(250, int(bal * min(max_bank_pct, kelly_pct)))
+                            kelly_cap = max(1000, int(bal * min(max_bank_pct, kelly_pct)))
                             recover_need = max(0, peak_bal - bal) if rank_n == 1 else 0
                             profit_aim = max(1200, int(bal * 0.12))
                             target_net_profit = int((recover_need * 0.45) + profit_aim)
                             recovery_stake = int(target_net_profit / max(0.20, effective_odds - 1.0))
-                            min_floor_rec = min(kelly_cap, max(600, int(bal * 0.08)))
+                            min_floor_rec = min(kelly_cap, max(1000, int(bal * 0.08)))
                             rec_cap = min(kelly_cap, max(min_floor_rec, recovery_stake))
                             if it["amount"] > rec_cap:
                                 it["amount"] = rec_cap
@@ -1562,6 +1610,20 @@ class MasterCrossBetEngine:
                 if new_stake < prev_stake:
                     total_mains_stake = new_stake
                     projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
+
+        # Ensure funded Lead Main (>=3k) never fires a tiny <1k dust bet (except near-milestone finisher)
+        if not low_odds_guard and eligible_mains:
+            lead_al_chk = eligible_mains[0][0]["alias"]
+            lead_bal_chk = int(main_meta[lead_al_chk].get("balance", 0) or 0)
+            lead_amt_chk = int(main_meta[lead_al_chk].get("amount", 0) or 0)
+            next_m_chk = _next_reward_target(streamer, lead_bal_chk)
+            near_finisher = bool(next_m_chk and (next_m_chk - lead_bal_chk) <= 3000)
+            if lead_bal_chk >= 3000 and lead_amt_chk < 1000 and not near_finisher and strategy != "random_gamble":
+                low_odds_guard = True
+                total_mains_stake = 0
+                main_batches = {}
+                eligible_mains = []
+                logger.info(f"⏭️ [NoTinyBetSkip] {streamer}: Lead Main stake {lead_amt_chk:,} < 1,000 — skipping cleanly!")
 
         # Fix #3: SelfBetGuard — subtract manual Kick bets (e.g. XyroPlayzz) before sending Lead Main
         manual_hero_pts = int(manual_by_oid.get(hero_id, 0) or 0)
@@ -1705,6 +1767,14 @@ class MasterCrossBetEngine:
             )
             return ok_mains
 
+        if low_odds_guard:
+            analysis["skipped_low_ev"] = True
+            analysis["auto_executed"] = False
+            logger.info(
+                f"⏭️ [NoTinyBet] {streamer} '{analysis.get('title')}' — skipped cleanly (Mains=0, no tiny bets)."
+            )
+            return
+
         # Phase 3: Dispatch Main Collectors on clean Miner-2 queue, then any remaining Miner-2 feeders
         surge_tag = f", feeder_surge=x{feeder_rebound_mult:.2f}" if feeder_rebound_mult > 1.0 else ""
         logger.info(
@@ -1782,19 +1852,36 @@ class MasterCrossBetEngine:
         analysis["auto_executed"] = True
         analysis["executed"] = True
         analysis["executed_bets_count"] = len(executed_bets)
-        if executed_bets:
+        lead_placed_stake = max(
+            (int(b.get("amount", 0) or 0) for b in executed_bets if b.get("role") == "PRIMARY_HERO_COLLECTOR"),
+            default=0,
+        )
+        if executed_bets and lead_placed_stake >= 500:
             self._pending_resolutions[streamer.lower()] = {
                 "pred_id": pred_id,
                 "hero_outcome_id": hero_id,
                 "strategy": strategy,
                 "category": analysis.get("category", "other"),
                 "title": analysis.get("title", ""),
+                "lead_stake": lead_placed_stake,
             }
 
         logger.success(
             f"🎉 Fleet Cross-Bet Complete in {elapsed_sec}s! Dispatched {len(executed_bets)} bets on {streamer} | "
             f"Real Kick Odds: {actual_hero_odds:.2f}x (Hero={actual_hero_pool:,} vs Opp={actual_opp_pool:,})"
         )
+
+    async def _post_win_notify_check(self, streamer: str):
+        """Immediately checks Lead Main live balance after a win on notify-checkpoint channels (e.g. 80k Harsh)."""
+        await asyncio.sleep(1.5)
+        for alias in (self.hero_aliases[:2] if self.hero_aliases else [self.hero_alias]):
+            tok = (self.hero_accounts_map or {}).get(alias, {}).get("token") or (self.hero_token if alias == self.hero_alias else None)
+            if not tok:
+                continue
+            pts = await asyncio.to_thread(self.fetch_live_account_points, streamer, tok)
+            if pts is not None:
+                self.check_notify_milestones(streamer, alias, pts)
+                break
 
     def _check_resolved_prediction(self, raw_p: Any, streamer: str):
         """Records every RESOLVED streamer result + watcher accuracy for self-learning and updates pending bet streaks."""
@@ -1839,10 +1926,21 @@ class MasterCrossBetEngine:
                 self.active_prediction["hero_odds"] = round(tot_real / h_real, 2)
         if state == "RESOLVED" and pred.get("winning_outcome_id"):
             won = (pred.get("winning_outcome_id") == pending["hero_outcome_id"])
-            self.learning_tracker.record_resolution(streamer, pred_id, won=won, category=pending.get("category"))
+            self.learning_tracker.record_resolution(
+                streamer,
+                pred_id,
+                won=won,
+                category=pending.get("category"),
+                stake_amount=int(pending.get("lead_stake", 0) or 0),
+            )
             self._pending_resolutions.pop(streamer.lower(), None)
             tag = "✅ WON" if won else "❌ LOST"
             logger.info(f"{tag} [Result] {streamer} '{pending['title']}' [{pending['strategy']}]")
+            if won and streamer.lower() in _NOTIFY_MILESTONES:
+                try:
+                    asyncio.get_running_loop().create_task(self._post_win_notify_check(streamer))
+                except RuntimeError:
+                    pass
         elif state == "CANCELLED":
             self._pending_resolutions.pop(streamer.lower(), None)
 
