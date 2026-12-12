@@ -605,16 +605,22 @@ class MasterCrossBetEngine:
             outcomes, total_voters, total_points
         )
 
-        # Map-side / team-flip guesses (e.g. Side: Attack vs Defense) are near-50/50 flips; stay cautious.
+        # Map-side flips (e.g. Side: Attack vs Defense): pick the lighter public pool side,
+        # bet 5k per eligible Main, and pump the opposite side with feeders for 5x-10x odds.
         title_low = (title or "").strip().lower()
         has_side_words = any(
             bool(set(re.sub(r"[^a-z0-9\s]", "", (o.get("title") or "").lower()).split()) & _SIDE_WORDS)
             for o in outcomes[:2]
         )
         if has_side_words or title_low in ("side", "which side", "attack or defense", "att or def"):
-            if watcher_pts_edge >= 72.0 and total_voters >= 8:
-                return watcher_top, watcher_other, "balanced_arbitrage", consensus_pct, "SIDE_HEAVY_MONEY", 0.65
-            return watcher_top, watcher_other, "random_gamble", 50.0, "SIDE_FLIP_CAUTION", 0.65
+            lower_pool, higher_pool = sorted(
+                outcomes[:2],
+                key=lambda o: (
+                    o.get("total_vote_amount", 0) or 0,
+                    o.get("vote_count", 0) or o.get("voters_count", 0) or 0,
+                ),
+            )
+            return lower_pool, higher_pool, "side_odds_pump", 50.0, "SIDE_ODDS_PUMP", 1.0
 
         win_out, lose_out = _map_outcomes_by_streamer_result(title, outcomes)
         if not (win_out and lose_out):
@@ -934,8 +940,14 @@ class MasterCrossBetEngine:
             h_alias = h["alias"]
             balance = h.get("actual_pts", 0)
             if strategy == "random_gamble":
-                # 50/50 Coin Flip / Dice / Map Side flip: strict capital preservation
+                # 50/50 Coin Flip / Dice: strict capital preservation
                 amt = max(10, min(150, int(balance * 0.03)))
+            elif strategy == "side_odds_pump":
+                # Side Flip 5x-10x Mode: bet 5,000 per eligible Main while Feeders inflate opposite pool
+                base_side = min(balance, 5000)
+                if surplus_cap is not None:
+                    base_side = min(base_side, surplus_cap)
+                amt = max(10, base_side)
             elif surplus_cap is not None and surplus_cap >= 10:
                 # Multi-Shot Upper-Money Mode: scale up when form & watcher money agree, trim on caution
                 base_surplus = int(surplus_cap * 0.45 * confluence_mult)
@@ -1021,6 +1033,9 @@ class MasterCrossBetEngine:
                     out_title = hero_title if pick_hero_side else feeder_title
                     role = "COINFLIP_HEDGE_HERO" if pick_hero_side else "COINFLIP_HEDGE_FEEDER"
                     amt = max(10, min(250, int(balance * 0.15)))
+                elif strategy == "side_odds_pump":
+                    out_id, out_title, role = feeder_id, feeder_title, "SIDE_ODDS_PUMP"
+                    amt = max(10, min(balance, 15000, int(balance * 0.90)))
                 elif strategy in ("consensus_funnel", "contrarian_funnel"):
                     out_id, out_title, role = feeder_id, feeder_title, "FEEDER_DONOR"
                     eff_pct = min(0.80, base_feed_pct * feeder_freq_mult)
@@ -1045,6 +1060,23 @@ class MasterCrossBetEngine:
                 else:
                     opp_pump += amt
                 orders.append((acc, out_id, out_title, role, amt))
+
+            if strategy == "side_odds_pump" and opp_pump > 0:
+                # Cap opposite feeder pump cleanly at ~10.0x target Hero odds so spare feeder pts survive
+                hero_side_total = max(1, hero_pool_pts + mains_stake_val + hero_pump)
+                needed_for_10x = max(0, int(9.0 * hero_side_total) - feeder_pool_pts)
+                if opp_pump > needed_for_10x:
+                    if needed_for_10x < 50:
+                        return [], hero_pump, 0
+                    scale = needed_for_10x / opp_pump
+                    scaled_orders = []
+                    new_opp_pump = 0
+                    for acc, oid, otitle, role, amt in orders:
+                        s_amt = int(amt * scale)
+                        if s_amt >= 10:
+                            scaled_orders.append((acc, oid, otitle, role, s_amt))
+                            new_opp_pump += s_amt
+                    return scaled_orders, hero_pump, new_opp_pump
             return orders, hero_pump, opp_pump
 
         planned_feeders, est_hero_feed, est_opp_feed = _plan_feeder_orders(total_mains_stake, capture_ratio)
@@ -1053,7 +1085,7 @@ class MasterCrossBetEngine:
         projected_odds = (total_est_pool / hero_den) if total_est_pool > 0 else live_hero_odds
 
         low_odds_guard = False
-        min_ev_odds = 1.22 if strategy == "statistical_edge" else (1.30 if strategy in ("consensus_funnel", "contrarian_funnel", "balanced_arbitrage") else 1.0)
+        min_ev_odds = 2.40 if strategy == "side_odds_pump" else (1.22 if strategy == "statistical_edge" else (1.30 if strategy in ("consensus_funnel", "contrarian_funnel", "balanced_arbitrage") else 1.0))
         if hero_pool_pts > 0 and projected_odds < min_ev_odds and total_mains_stake > 0:
             feeder_total = feeder_pool_pts + est_opp_feed
             max_ev_mains = int(feeder_total / max(0.05, min_ev_odds - 1.0)) - (hero_pool_pts + est_hero_feed)
@@ -1430,7 +1462,7 @@ class MasterCrossBetEngine:
             # Late arrival safeguard (3-6s left): Mains-only if odds >= 1.35x, avoiding locked-out feeder races
             if remaining < 6:
                 hero_odds = float(analysis.get("hero_odds", 1.0) or 1.0)
-                if hero_odds < 1.35 or strategy == "random_gamble":
+                if hero_odds < 1.35 or strategy in ("random_gamble", "side_odds_pump"):
                     self.processed_predictions.add(pred_id)
                     logger.info(f"⏭️ [LateGuard] Skipping {streamer} ({remaining}s left, odds={hero_odds:.2f}x)")
                     return
