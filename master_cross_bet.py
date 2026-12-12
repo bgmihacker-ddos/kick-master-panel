@@ -318,6 +318,7 @@ class MasterCrossBetEngine:
         self._recently_live_preds: Dict[str, float] = {}
         self._pending_resolutions: Dict[str, Dict[str, Any]] = {}
         self._inflight_streamers: set = set()
+        self._dispatched_main_keys: set = set()
         self._last_429_warn: float = 0.0
         self._thread_local = threading.local()
         self.active_prediction: Optional[Dict[str, Any]] = None
@@ -743,7 +744,7 @@ class MasterCrossBetEngine:
                 "outcome_id": hero_id,
                 "amount": amt,
             })
-            main_meta[h_alias] = {"worker": w, "amount": amt, "rank": rank_idx + 1}
+            main_meta[h_alias] = {"worker": w, "amount": amt, "rank": rank_idx + 1, "surplus_cap": surplus_cap}
             total_mains_stake += amt
 
         # Estimate Pool Capture & Projected Odds Guard BEFORE committing large Main stakes (exact per-side split math)
@@ -872,11 +873,27 @@ class MasterCrossBetEngine:
 
             ok_mains: List[Dict[str, Any]] = []
             placed_aliases = set()
+            timed_out_aliases = set()
             for w, items in main_batches.items():
-                results = await w.send_bet_batch(items)
+                dedup_items = []
+                for it in items:
+                    dkey = (pred_id, it["alias"])
+                    if dkey not in self._dispatched_main_keys:
+                        self._dispatched_main_keys.add(dkey)
+                        dedup_items.append(it)
+                    else:
+                        timed_out_aliases.add(it["alias"])
+                if len(self._dispatched_main_keys) > 500:
+                    self._dispatched_main_keys = set(list(self._dispatched_main_keys)[-250:])
+                if not dedup_items:
+                    continue
+
+                results = await w.send_bet_batch(dedup_items)
                 for r in results:
-                    if isinstance(r, dict) and r.get("success"):
-                        al = r.get("alias")
+                    if not isinstance(r, dict):
+                        continue
+                    al = r.get("alias")
+                    if r.get("success"):
                         placed_aliases.add(al)
                         amt_used = r.get("amount", main_meta[al]["amount"])
                         ok_mains.append({
@@ -887,8 +904,15 @@ class MasterCrossBetEngine:
                             "amount": amt_used,
                             "status": "success",
                         })
+                    elif r.get("timed_out"):
+                        # Worker timed out on HTTP read, meaning it may still finish placing the bet — NEVER double-fire fallback!
+                        timed_out_aliases.add(al)
+                        logger.warning(f"⏳ [TimeoutGuard] Worker {w.name} timed out for [{al}] on {streamer} — skipping direct fallback to prevent double-bet!")
 
-            missed = [h for h, _ in eligible_mains if h["alias"] not in placed_aliases]
+            missed = [
+                h for h, _ in eligible_mains
+                if h["alias"] not in placed_aliases and h["alias"] not in timed_out_aliases
+            ]
             if missed:
                 from kick_prediction import KickPrediction
                 async def _fallback_one(h):
@@ -898,6 +922,17 @@ class MasterCrossBetEngine:
                     if not h_token:
                         return None
                     try:
+                        # Re-verify live Kick balance before direct fallback so RewardLockShield is never breached
+                        live_check = await asyncio.to_thread(self.fetch_live_account_points, streamer, h_token)
+                        if live_check is not None:
+                            s_cap = _reward_lock_surplus(streamer, live_check)
+                            had_surplus_lock = main_meta[h_alias].get("surplus_cap") is not None
+                            if (had_surplus_lock and s_cap is None) or (s_cap is not None and s_cap < 10):
+                                return None
+                            if s_cap is not None:
+                                amt = min(amt, s_cap)
+                            if amt < 10 or live_check < amt:
+                                return None
                         pred_client = KickPrediction(proxy=None)
                         ok, _ = await asyncio.to_thread(pred_client.vote_prediction, streamer, hero_id, amt, h_token)
                         if ok:
@@ -962,12 +997,16 @@ class MasterCrossBetEngine:
                     })
             return ok_bets
 
-        # Fire Main 8 Collector Group + all worker feeder batches simultaneously!
+        # Fire Main Collector Group FIRST (before miner-2 feeders saturate miner-2's queue!), then dispatch all feeders in parallel!
         t_start = time.time()
-        all_tasks = [dispatch_main_collectors()] + [
+        main_res = await dispatch_main_collectors()
+        if isinstance(main_res, list):
+            executed_bets.extend(main_res)
+
+        feeder_tasks = [
             dispatch_worker_feeders(w, items) for w, items in worker_batches.items()
         ]
-        gathered = await asyncio.gather(*all_tasks, return_exceptions=True)
+        gathered = await asyncio.gather(*feeder_tasks, return_exceptions=True) if feeder_tasks else []
 
         for res_list in gathered:
             if isinstance(res_list, list):

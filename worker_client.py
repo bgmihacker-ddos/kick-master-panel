@@ -32,6 +32,7 @@ class WorkerNodeClient:
         self._last_fetch_time: float = 0.0
         self.cache_ttl: float = 25.0
         self._session: Optional[aiohttp.ClientSession] = None
+        self._supports_batch: Optional[bool] = None
 
     async def _get_session(self, timeout_sec: float = 10.0) -> aiohttp.ClientSession:
         """Reuses a persistent TCP/TLS session per worker for ultra-fast parallel requests."""
@@ -167,32 +168,40 @@ class WorkerNodeClient:
         }
         try:
             session = await self._get_session()
-            async with session.post(f"{self.api_url}/api/bet", json=payload, timeout=aiohttp.ClientTimeout(total=8.0)) as resp:
+            async with session.post(f"{self.api_url}/api/bet", json=payload, timeout=aiohttp.ClientTimeout(total=22.0)) as resp:
                 data = await resp.json()
                 return data
+        except asyncio.TimeoutError:
+            return {"success": False, "timed_out": True, "error": "Worker /api/bet timeout (may still complete)"}
         except Exception as e:
             return {"success": False, "error": str(e)}
 
     async def send_bet_batch(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Dispatches an entire batch of bets to a worker via /api/bet/batch, with parallel /api/bet fallback."""
+        """Dispatches an entire batch of bets to a worker via /api/bet/batch, with parallel /api/bet fallback (only on 404)."""
         if not items:
             return []
         if self.readonly:
             return [{"alias": it["alias"], "success": False, "error": "readonly"} for it in items]
 
-        try:
-            session = await self._get_session()
-            async with session.post(
-                f"{self.api_url}/api/bet/batch",
-                json={"bets": items},
-                timeout=aiohttp.ClientTimeout(total=20.0),
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if isinstance(data, dict) and isinstance(data.get("results"), list):
-                        return data["results"]
-        except Exception as e:
-            logger.debug(f"[{self.name}] Batch bet endpoint fallback notice: {e}")
+        if self._supports_batch is not False:
+            try:
+                session = await self._get_session()
+                async with session.post(
+                    f"{self.api_url}/api/bet/batch",
+                    json={"bets": items},
+                    timeout=aiohttp.ClientTimeout(total=22.0),
+                ) as resp:
+                    if resp.status == 200:
+                        self._supports_batch = True
+                        data = await resp.json()
+                        if isinstance(data, dict) and isinstance(data.get("results"), list):
+                            return data["results"]
+                    elif resp.status in (404, 405):
+                        self._supports_batch = False
+            except asyncio.TimeoutError:
+                return [{"alias": it["alias"], "success": False, "timed_out": True, "error": "batch timeout"} for it in items]
+            except Exception as e:
+                logger.debug(f"[{self.name}] Batch bet endpoint fallback notice: {e}")
 
         # Fallback for workers without /api/bet/batch (e.g. untouched miner-2): fire concurrently via shared TCP pool
         async def _one(it: Dict[str, Any]) -> Dict[str, Any]:
