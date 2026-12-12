@@ -38,6 +38,29 @@ _POS_WORDS = {"us", "yes", "win", "won", "haan", "han", "live", "chicken", "wwcd
 _NEG_WORDS = {"them", "no", "nahi", "nah", "nope", "lose", "loss", "lost", "dip", "har", "haar", "out", "dead", "nhi", "fail", "defeat", "l", "opps", "opp"}
 _SIDE_WORDS = {"attack", "defense", "attacker", "defender", "ct", "t", "att", "def"}
 
+# High-frequency + huge-pool channels keep selective EV skips & light feeders to avoid burning feeder ammo.
+_ALWAYS_SELECTIVE_HIGH_FREQ = {"nonstopgaming"}
+# Channels where fleet feeders genuinely move the pool (plus all LOW/MEDIUM frequency channels).
+_PRIORITY_ADJUST_STREAMERS = {"harshkhelraay", "hydraflick", "binks69"}
+
+
+def _allows_pool_adjust_no_skip(
+    streamer: str,
+    freq_profile: Optional[Dict[str, Any]],
+    hero_pool_pts: int = 0,
+    feeder_pool_pts: int = 0,
+) -> bool:
+    """Returns True for binks/harsh/hydra and LOW/MEDIUM-freq streams where feeders can adjust odds."""
+    s = (streamer or "").strip().lower()
+    if s in _ALWAYS_SELECTIVE_HIGH_FREQ:
+        return False
+    if s in _PRIORITY_ADJUST_STREAMERS:
+        return True
+    tier = (freq_profile or {}).get("freq_tier", "MEDIUM")
+    if tier == "HIGH" and (int(hero_pool_pts or 0) + int(feeder_pool_pts or 0)) >= 120000:
+        return False
+    return True
+
 
 def _map_outcomes_by_streamer_result(title: str, outcomes: List[Dict[str, Any]]):
     """Maps a binary prediction's outcomes to (streamer_win_outcome, streamer_lose_outcome), or (None, None) for non-skill flips."""
@@ -1298,6 +1321,7 @@ class MasterCrossBetEngine:
         hero_pool_pts = int(analysis.get("hero_pool_pts", 0) or 0)
         feeder_pool_pts = int(analysis.get("feeder_pool_pts", 0) or 0)
         live_hero_odds = float(analysis.get("hero_odds", 2.0) or 2.0)
+        pool_adjust_mode = _allows_pool_adjust_no_skip(streamer, freq_profile, hero_pool_pts, feeder_pool_pts)
         min_ev_odds = 2.40 if strategy == "side_odds_pump" else (1.22 if strategy == "statistical_edge" else (1.30 if strategy in ("consensus_funnel", "contrarian_funnel", "balanced_arbitrage") else 1.0))
         p_est = float(analysis.get("p_est", 0.56) or 0.56)
         dilute = 0.92 if (strategy not in ("controlled_funnel", "side_odds_pump", "random_gamble") and hero_pool_pts >= 20000) else 1.0
@@ -1327,6 +1351,8 @@ class MasterCrossBetEngine:
             orders = []
             hero_pump = 0
             opp_pump = 0
+            if late_mains_only and not pool_adjust_mode:
+                return orders, hero_pump, opp_pump
             eff_light_pct = min(0.30, base_feed_pct * feeder_rebound_mult) if capture_mode == "WHALE_CROWDED_LIGHT" else base_feed_pct
             eff_light_cap = int(base_feed_cap * feeder_rebound_mult) if capture_mode == "WHALE_CROWDED_LIGHT" else base_feed_cap
             for idx, acc in enumerate(other_accs):
@@ -1419,7 +1445,7 @@ class MasterCrossBetEngine:
         total_est_pre = hero_den_pre + feeder_pool_pts + est_opp_feed
         pre_projected_odds = (total_est_pre / hero_den_pre) if total_est_pre > 0 else live_hero_odds
 
-        if strategy not in ("side_odds_pump", "controlled_funnel") and (hero_pool_pts + feeder_pool_pts) > 0 and pre_projected_odds < ev_target_raw:
+        if pool_adjust_mode and strategy not in ("side_odds_pump", "controlled_funnel") and (hero_pool_pts + feeder_pool_pts) > 0 and pre_projected_odds < ev_target_raw:
             capture_mode = "ODDS_ADJUST_PUMP"
             planned_feeders, est_hero_feed, est_opp_feed = _plan_feeder_orders(total_mains_stake, capture_ratio, force_odds_pump=True)
             hero_den_pre = max(1, hero_pool_pts + total_mains_stake + est_hero_feed)
@@ -1432,7 +1458,7 @@ class MasterCrossBetEngine:
 
         worker_batches: Dict[Any, List[Dict[str, Any]]] = {}
         feeder_meta: Dict[str, Dict[str, Any]] = {}
-        if planned_feeders:
+        if planned_feeders and (pool_adjust_mode or (not late_mains_only and pre_projected_odds >= 1.05)):
             for acc, out_id, out_title, role, amt in planned_feeders:
                 alias = acc["alias"]
                 w = acc["worker"]
@@ -1475,7 +1501,8 @@ class MasterCrossBetEngine:
 
         low_odds_guard = False
 
-        # Fix #3: Pre-Phase-1 Manual Opposite-Side Check (XyroPlayzz self-bet protection only — never skip normal bets)
+        # Fix #3: Pre-Phase-1 Manual Opposite-Side Check (XyroPlayzz self-bet protection);
+        # High-freq whale channels (not pool_adjust_mode) also retain PreFeederSkip to preserve feeder ammo.
         pre_manual_opp = int(manual_by_oid.get(feeder_id, 0) or 0)
         if pre_manual_opp >= 1000:
             phase1_batches = {}
@@ -1484,6 +1511,24 @@ class MasterCrossBetEngine:
             logger.warning(
                 f"🛑 [SelfBetGuard-Pre] {streamer}: XyroPlayzz already bet {pre_manual_opp:,} on opposite side — aborting Mains & Feeders!"
             )
+        elif not pool_adjust_mode and use_two_phase and phase1_batches and hero_pool_pts > 0:
+            p1_h = sum(it["amount"] for items in phase1_batches.values() for it in items if it["outcome_id"] == hero_id)
+            p1_o = sum(it["amount"] for items in phase1_batches.values() for it in items if it["outcome_id"] != hero_id)
+            r_h = sum(it["amount"] for items in post_main_feeder_batches.values() for it in items if it["outcome_id"] == hero_id)
+            r_o = sum(it["amount"] for items in post_main_feeder_batches.values() for it in items if it["outcome_id"] != hero_id)
+            max_den = max(1, hero_pool_pts + total_mains_stake + p1_h + r_h)
+            max_tot = max_den + feeder_pool_pts + p1_o + r_o
+            max_raw = max_tot / max_den
+            max_eff = max_raw * dilute
+            max_ev = (p_est * max_eff) - 1.0
+            if max_eff < min_ev_odds or max_ev <= 0.015:
+                phase1_batches = {}
+                post_main_feeder_batches = {}
+                low_odds_guard = True
+                logger.warning(
+                    f"⏭️ [PreFeederSkip] {streamer} '{analysis.get('title')}' (high-freq/pool protect) max eff_odds={max_eff:.2f}x "
+                    f"(EV={max_ev*100:+.1f}%) — skipping Feeders & cutting Mains!"
+                )
 
         t_start = time.time()
         phase1_hero_landed = 0
@@ -1581,7 +1626,8 @@ class MasterCrossBetEngine:
             main_batches = {}
             eligible_mains = []
         elif hero_pool_pts > 0 and effective_odds < min_ev_odds and total_mains_stake > 0:
-            req_raw = min_ev_odds / dilute
+            dilute_live = 0.92 if (strategy not in ("controlled_funnel", "side_odds_pump", "random_gamble") and hero_pool_pts >= 20000) else 1.0
+            req_raw = min_ev_odds / dilute_live
             feeder_total = feeder_pool_pts + rem_opp_feed
             max_ev_mains = int(feeder_total / max(0.05, req_raw - 1.0)) - (hero_pool_pts + rem_hero_feed)
             if max_ev_mains >= 1000 and total_mains_stake > max_ev_mains:
@@ -1596,6 +1642,14 @@ class MasterCrossBetEngine:
                 logger.info(
                     f"⚖️ [EVTrim] {streamer} trimmed Mains to {total_mains_stake:,} pts to hold eff_odds={effective_odds:.2f}x >= {min_ev_odds:.2f}x"
                 )
+            elif not pool_adjust_mode:
+                low_odds_guard = True
+                total_mains_stake = 0
+                main_batches = {}
+                eligible_mains = []
+                logger.warning(
+                    f"⏭️ [LowOddsSkip] {streamer} '{analysis.get('title')}' (high-freq/pool protect) eff_odds={effective_odds:.2f}x < {min_ev_odds:.2f}x — skipping!"
+                )
             else:
                 total_mains_stake = _apply_safe_floor_mains(floor_pct=0.05, max_floor=1500)
                 projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
@@ -1604,16 +1658,26 @@ class MasterCrossBetEngine:
                     f"— Feeders adjusted max possible; placing safe floor={total_mains_stake:,} (no skip)"
                 )
 
-        # Phase 2: Real-Time Odds Recovery + Profit Aim + Reserve + Fractional Kelly Sizing (never skip; floor thin EV spots)
+        # Phase 2: Real-Time Odds Recovery + Profit Aim + Reserve + Fractional Kelly Sizing
         if not low_odds_guard and strategy not in ("controlled_funnel", "side_odds_pump", "random_gamble") and total_mains_stake > 0:
             ev_edge = (p_est * effective_odds) - 1.0
             if ev_edge <= 0.025:
-                total_mains_stake = _apply_safe_floor_mains(floor_pct=0.05, max_floor=2000)
-                projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
-                logger.info(
-                    f"📐 [KellyFloor] {streamer} '{analysis.get('title')}' p_est={p_est:.2f} @ eff={effective_odds:.2f}x (raw={projected_odds:.2f}x, "
-                    f"EV={ev_edge*100:+.1f}%) — placing disciplined floor={total_mains_stake:,} after Feeder adjustment (no skip)"
-                )
+                if not pool_adjust_mode:
+                    low_odds_guard = True
+                    total_mains_stake = 0
+                    main_batches = {}
+                    eligible_mains = []
+                    logger.warning(
+                        f"⏭️ [KellySkip] {streamer} '{analysis.get('title')}' (high-freq/pool protect) p_est={p_est:.2f} @ eff={effective_odds:.2f}x "
+                        f"(EV={ev_edge*100:+.1f}%) — skipping!"
+                    )
+                else:
+                    total_mains_stake = _apply_safe_floor_mains(floor_pct=0.05, max_floor=2000)
+                    projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
+                    logger.info(
+                        f"📐 [KellyFloor] {streamer} '{analysis.get('title')}' p_est={p_est:.2f} @ eff={effective_odds:.2f}x (raw={projected_odds:.2f}x, "
+                        f"EV={ev_edge*100:+.1f}%) — placing disciplined floor={total_mains_stake:,} after Feeder adjustment (no skip)"
+                    )
             else:
                 kelly_full = ev_edge / max(0.25, effective_odds - 1.0)
                 kelly_pct = max(0.03, 0.45 * kelly_full)
@@ -1643,22 +1707,31 @@ class MasterCrossBetEngine:
                     total_mains_stake = new_stake
                     projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
 
-        # Ensure funded Lead Main (>=3k) never fires a tiny <1k dust bet (unless capped by RewardLock surplus_cap)
+        # Ensure funded Lead Main (>=3k) never fires a tiny <1k dust bet (skip on selective high-freq channels, clamp on pool-adjust channels)
         if not low_odds_guard and eligible_mains:
             lead_al_chk = eligible_mains[0][0]["alias"]
             lead_w_chk = eligible_mains[0][0]["worker"]
             lead_bal_chk = int(main_meta[lead_al_chk].get("balance", 0) or 0)
             lead_amt_chk = int(main_meta[lead_al_chk].get("amount", 0) or 0)
             surplus_cap_chk = main_meta[lead_al_chk].get("surplus_cap")
-            if lead_bal_chk >= 3000 and 0 < lead_amt_chk < 1000 and surplus_cap_chk is None:
-                bumped_amt = min(lead_bal_chk, 1000)
-                total_mains_stake = max(0, total_mains_stake - lead_amt_chk + bumped_amt)
-                main_meta[lead_al_chk]["amount"] = bumped_amt
-                for it in main_batches.get(lead_w_chk, []):
-                    if it["alias"] == lead_al_chk:
-                        it["amount"] = bumped_amt
-                projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
-                logger.info(f"📏 [ProperStakeFloor] {streamer}: bumped Lead Main {lead_amt_chk:,} -> {bumped_amt:,} (>= 1,000 proper stake)")
+            next_m_chk = _next_reward_target(streamer, lead_bal_chk)
+            near_finisher_chk = bool(next_m_chk and (next_m_chk - lead_bal_chk) <= 3000)
+            if lead_bal_chk >= 3000 and 0 < lead_amt_chk < 1000:
+                if not pool_adjust_mode and not near_finisher_chk and strategy != "random_gamble":
+                    low_odds_guard = True
+                    total_mains_stake = 0
+                    main_batches = {}
+                    eligible_mains = []
+                    logger.info(f"⏭️ [NoTinyBetSkip] {streamer}: Lead Main stake {lead_amt_chk:,} < 1,000 — skipping cleanly!")
+                elif pool_adjust_mode and surplus_cap_chk is None:
+                    bumped_amt = min(lead_bal_chk, 1000)
+                    total_mains_stake = max(0, total_mains_stake - lead_amt_chk + bumped_amt)
+                    main_meta[lead_al_chk]["amount"] = bumped_amt
+                    for it in main_batches.get(lead_w_chk, []):
+                        if it["alias"] == lead_al_chk:
+                            it["amount"] = bumped_amt
+                    projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
+                    logger.info(f"📏 [ProperStakeFloor] {streamer}: bumped Lead Main {lead_amt_chk:,} -> {bumped_amt:,} (>= 1,000 proper stake)")
 
         # Fix #3: SelfBetGuard — subtract manual Kick bets (e.g. XyroPlayzz) before sending Lead Main
         manual_hero_pts = int(manual_by_oid.get(hero_id, 0) or 0)
@@ -1804,9 +1877,15 @@ class MasterCrossBetEngine:
 
         if low_odds_guard:
             analysis["auto_executed"] = False
-            logger.info(
-                f"🛑 [SelfBetAbort] {streamer} '{analysis.get('title')}' — aborted Mains & Feeders due to XyroPlayzz opposite-side bet."
-            )
+            if pre_manual_opp >= 1000:
+                logger.info(
+                    f"🛑 [SelfBetAbort] {streamer} '{analysis.get('title')}' — aborted Mains & Feeders due to XyroPlayzz opposite-side bet."
+                )
+            else:
+                analysis["skipped_low_ev"] = True
+                logger.info(
+                    f"⏭️ [NoTinyBet] {streamer} '{analysis.get('title')}' — skipped cleanly on high-freq protect (Mains=0)."
+                )
             return
 
         # Phase 3: Dispatch Main Collectors on clean Miner-2 queue, then any remaining Miner-2 feeders
@@ -2059,8 +2138,24 @@ class MasterCrossBetEngine:
             else:
                 late_remaining_trigger = max(25, min(32, duration - 35))
 
-            # Late arrival safeguard (<13s fires Mains first so Phase 1 never misses lock; never skip bets >= 3s left)
-            if remaining < 13:
+            freq_profile_chk = self.learning_tracker.get_profile(streamer)
+            pool_adjust_chk = _allows_pool_adjust_no_skip(
+                streamer,
+                freq_profile_chk,
+                int(analysis.get("hero_pool_pts", 0) or 0),
+                int(analysis.get("feeder_pool_pts", 0) or 0),
+            )
+
+            # Late arrival safeguard: high-freq selective channels skip <6s low-odds/side; pool-adjust channels never skip (>=3s)
+            if remaining < 6 and not pool_adjust_chk:
+                hero_odds = float(analysis.get("hero_odds", 1.0) or 1.0)
+                if hero_odds < 1.35 or strategy in ("random_gamble", "side_odds_pump"):
+                    self.processed_predictions.add(pred_id)
+                    logger.info(f"⏭️ [LateGuard] Skipping {streamer} ({remaining}s left, odds={hero_odds:.2f}x)")
+                    return
+                analysis["late_mains_only"] = True
+                should_fire_now = True
+            elif remaining < 13:
                 analysis["late_mains_only"] = True
                 should_fire_now = True
             else:
@@ -2074,6 +2169,17 @@ class MasterCrossBetEngine:
                 analysis["auto_executed"] = False
                 self.active_prediction = analysis
                 return
+
+            # Zero-Leak Guard for pure 50/50 on selective high-freq streams (pool-adjust streams pump feeders toward ~2.18x instead)
+            if strategy == "random_gamble" and not pool_adjust_chk:
+                hero_odds = float(analysis.get("hero_odds", 1.0) or 1.0)
+                if hero_odds < 2.15:
+                    self.processed_predictions.add(pred_id)
+                    logger.info(
+                        f"🛡️ [ZeroLeak] Skipping 50/50 {streamer} '{analysis.get('title')}' "
+                        f"(odds={hero_odds:.2f}x < 2.15x; high-freq protect)"
+                    )
+                    return
 
             analysis["waiting_for_consensus"] = False
             self.active_prediction = analysis
