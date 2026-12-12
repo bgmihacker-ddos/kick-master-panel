@@ -36,7 +36,7 @@ _SEEDED_STREAMER_PRIORS: Dict[str, Dict[str, Any]] = {
 
 _POS_WORDS = {"us", "yes", "win", "won", "haan", "han", "live", "chicken", "wwcd", "booyah", "pass", "victory", "w"}
 _NEG_WORDS = {"them", "no", "nahi", "nah", "nope", "lose", "loss", "lost", "dip", "har", "haar", "out", "dead", "nhi", "fail", "defeat", "l", "opps", "opp"}
-_SIDE_WORDS = {"attack", "defense", "attacker", "defender", "ct", "t", "att", "def"}
+_SIDE_WORDS = {"attack", "defense", "attacker", "defender", "attacking", "defending", "atk", "defn", "ct", "t", "att", "def"}
 
 # High-frequency + huge-pool channels keep selective EV skips & light feeders to avoid burning feeder ammo.
 _ALWAYS_SELECTIVE_HIGH_FREQ = {"nonstopgaming"}
@@ -173,19 +173,19 @@ _MAIN_TIER_PARAMS: Dict[str, Dict[int, tuple]] = {
         2: (0.12, 2500, 0.10, 1800),
     },
     "consensus_high": {
-        0: (0.28, 10000, 0.22, 7000),
-        1: (0.20, 6000, 0.15, 4000),
+        0: (0.30, 12000, 0.24, 8500),
+        1: (0.20, 6000, 0.15, 4500),
         2: (0.12, 2000, 0.09, 1500),
     },
     "consensus_med": {
-        0: (0.20, 5000, 0.16, 3500),
-        1: (0.14, 3000, 0.11, 2000),
+        0: (0.24, 8000, 0.18, 5500),
+        1: (0.15, 3500, 0.12, 2500),
         2: (0.09, 1200, 0.07, 900),
     },
     "balanced_arbitrage": {
-        0: (0.12, 1500, 0.09, 900),
-        1: (0.09, 900, 0.07, 600),
-        2: (0.06, 400, 0.05, 300),
+        0: (0.18, 6000, 0.14, 4500),
+        1: (0.12, 3000, 0.10, 2000),
+        2: (0.07, 1000, 0.06, 700),
     },
 }
 
@@ -773,7 +773,7 @@ class MasterCrossBetEngine:
         }
 
     def _resolve_standard_prediction(self, outcomes: List[Dict[str, Any]], total_voters: int, total_points: int = 0):
-        """Ranks outcomes by watcher money (65% pts share) + voter count (35% vote share)."""
+        """Ranks outcomes by watcher money (65% pts share) + voter count (35% vote share), capturing +EV split underdogs."""
         def _outcome_score(o: Dict[str, Any]):
             votes = o.get("vote_count", 0) or o.get("voters_count", 0) or 0
             pts = o.get("total_vote_amount", 0) or 0
@@ -785,10 +785,21 @@ class MasterCrossBetEngine:
         sorted_outcomes = sorted(outcomes, key=_outcome_score, reverse=True)
         outcome_0, outcome_1 = sorted_outcomes[0], sorted_outcomes[1]
         voters_0 = outcome_0.get("vote_count", 0) or outcome_0.get("voters_count", 0) or 0
+        voters_1 = outcome_1.get("vote_count", 0) or outcome_1.get("voters_count", 0) or 0
         pts_0 = outcome_0.get("total_vote_amount", 0) or 0
+        pts_1 = outcome_1.get("total_vote_amount", 0) or 0
         vote_pct = (voters_0 / total_voters * 100.0) if total_voters > 0 else 50.0
+        voter_majority_pct = (max(voters_0, voters_1) / total_voters * 100.0) if total_voters > 0 else 50.0
         watcher_pts_edge = (pts_0 / total_points * 100.0) if total_points > 0 else vote_pct
         blended_pct = 0.65 * watcher_pts_edge + 0.35 * vote_pct
+
+        # True 50/50 voter split (<57% vote majority) where whale money pushed the opposite side to >= 2.10x: take the +EV value side!
+        if total_voters >= 10 and voter_majority_pct < 57.0 and pts_0 > 0 and pts_1 > 0 and total_points >= 5000:
+            odds_0 = total_points / pts_0
+            odds_1 = total_points / pts_1
+            if odds_1 >= 2.10 and odds_0 < 1.88:
+                opp_vote_pct = (voters_1 / total_voters * 100.0) if total_voters > 0 else 50.0
+                return outcome_1, outcome_0, "value_underdog", round(100.0 - watcher_pts_edge, 1), round(opp_vote_pct, 1)
 
         min_cons = min(self.min_consensus_pct, 54.0)
         if (
@@ -816,8 +827,9 @@ class MasterCrossBetEngine:
             outcomes, total_voters, total_points
         )
 
-        # Map-side flips (e.g. Side: Attack vs Defense): pick the lighter public pool side,
-        # bet up to 10k per eligible Main, and pump the opposite side with feeders for 5x-10x odds.
+        # Map-side flips (e.g. Side: Attack vs Defense):
+        # If chat already saw the loaded map (>=75% skew & >=10 voters), ride the heavy confirmed side;
+        # otherwise (pre-load blind 50/50), bet lighter pool up to 10k/Main & pump opposite with feeders for 5x-10x.
         title_low = (title or "").strip().lower()
         has_side_words = any(
             bool(set(re.sub(r"[^a-z0-9\s]", "", (o.get("title") or "").lower()).split()) & _SIDE_WORDS)
@@ -831,7 +843,15 @@ class MasterCrossBetEngine:
                     o.get("vote_count", 0) or o.get("voters_count", 0) or 0,
                 ),
             )
+            h_pts = int(higher_pool.get("total_vote_amount", 0) or 0)
+            tot_side_pts = max(1, total_points)
+            heavy_share_pct = (h_pts / tot_side_pts * 100.0) if tot_side_pts > 0 else 50.0
+            if total_voters >= 10 and heavy_share_pct >= 75.0:
+                return higher_pool, lower_pool, "consensus_funnel", round(heavy_share_pct, 1), "SIDE_STREAM_CONFIRMED", 1.0, heavy_share_pct, None
             return lower_pool, higher_pool, "side_odds_pump", 50.0, "SIDE_ODDS_PUMP", 1.0, watcher_pts_edge, None
+
+        if w_strategy == "value_underdog":
+            return watcher_top, watcher_other, "balanced_arbitrage", max(50.0, 100.0 - consensus_pct), "SPLIT_VALUE_UNDERDOG", 1.15, watcher_pts_edge, None
 
         win_out, lose_out = _map_outcomes_by_streamer_result(title, outcomes)
         if not (win_out and lose_out):
@@ -1025,12 +1045,17 @@ class MasterCrossBetEngine:
                     streamer, title, analysis_outcomes, total_voters, total_points, form, cat_learn
                 )
 
-        elif streamer_lower == "sherlock" or any(kw in title_lower for kw in ["coin", "flip", "heads", "tails", "bo3", "dice", "roll", "odd", "even", "aa", "bb", "lower side", "higher side"]):
-            hero_outcome, feeder_outcome, _, _, watcher_pts_edge = self._resolve_standard_prediction(analysis_outcomes, total_voters, total_points)
+        elif streamer_lower == "sherlock" or bool(re.search(r"\b(?:coin|flip|heads|tails|bo3|dice|roll|odd|even|aa|bb|lower\s+side|higher\s+side)\b", title_lower)):
+            # Always favor higher-odds (lighter pool) side on true 50/50 flips so EV stays maximum
+            hero_outcome, feeder_outcome = sorted(
+                analysis_outcomes[:2],
+                key=lambda o: (o.get("total_vote_amount", 0) or 0, o.get("vote_count", 0) or o.get("voters_count", 0) or 0),
+            )
+            watcher_pts_edge = 50.0
             strategy = "random_gamble"
             consensus_pct = 50.0
             confluence_mode = "RANDOM_GAMBLE"
-            confluence_mult = 0.65
+            confluence_mult = 0.75
 
         else:
             hero_outcome, feeder_outcome, strategy, consensus_pct, confluence_mode, confluence_mult, watcher_pts_edge, form_aligned = self._resolve_streamer_confluence(
@@ -1266,8 +1291,8 @@ class MasterCrossBetEngine:
                 h_alias = h["alias"]
                 balance = h.get("actual_pts", 0)
                 if strategy == "random_gamble":
-                    # 50/50 / uncertain market: disciplined proper stake while Feeders adjust odds UP toward +EV
-                    amt = max(1000, min(2500, int(balance * 0.06))) if (rank_idx == 0 and balance >= 3000) else max(10, min(300, int(balance * 0.04)))
+                    # 50/50 / uncertain market: meaningful 8% stake (2k-4.5k on funded Lead Main) while Feeders push +EV
+                    amt = max(2000, min(4500, int(balance * 0.08))) if (rank_idx == 0 and balance >= 3000) else max(10, min(600, int(balance * 0.06)))
                 elif strategy == "side_odds_pump":
                     # Side Flip 5x-10x Mode: bet up to 10,000 per Main, capping at 25% of bankroll while rebuilding (<40k)
                     bankroll_side_cap = max(4000, int(balance * 0.25)) if balance >= 4000 else balance
@@ -1326,7 +1351,7 @@ class MasterCrossBetEngine:
         p_est = float(analysis.get("p_est", 0.56) or 0.56)
         dilute = 0.92 if (strategy not in ("controlled_funnel", "side_odds_pump", "random_gamble") and hero_pool_pts >= 20000) else 1.0
         ev_target_raw = 2.08 if strategy == "random_gamble" else max(min_ev_odds, (1.04 / max(0.35, p_est))) / dilute
-        ev_cushion_raw = 2.18 if strategy == "random_gamble" else min(2.40, max(ev_target_raw, (1.08 / max(0.35, p_est)) / dilute))
+        ev_cushion_raw = 2.25 if strategy == "random_gamble" else min(2.65, max(ev_target_raw, (1.18 / max(0.35, p_est)) / dilute))
 
         capture_ratio = total_mains_stake / max(1, total_mains_stake + hero_pool_pts)
         if capture_ratio >= 0.35 or hero_pool_pts < 40000:
@@ -1631,19 +1656,23 @@ class MasterCrossBetEngine:
                     f"— placing safe floor={total_mains_stake:,} (mode={capture_mode}, no skip)"
                 )
 
-        # Phase 2: Real-Time Odds Recovery + Profit Aim + Reserve + Fractional Kelly Sizing (never skip)
+        # Phase 2: Real-Time Odds Recovery + Profit Aim + Reserve + Faster 0.70x Kelly Sizing (never skip)
         if not low_odds_guard and strategy not in ("controlled_funnel", "side_odds_pump", "random_gamble") and total_mains_stake > 0:
             ev_edge = (p_est * effective_odds) - 1.0
             if ev_edge <= 0.025:
-                total_mains_stake = _apply_safe_floor_mains(floor_pct=0.05, max_floor=2000)
+                # Near-fair (~1.85x+ / EV >= -3%) gets a meaningful 8% (1.5k-4k) growth floor; deep chalk stays tighter at 5% (1k-2.2k)
+                near_fair = (ev_edge >= -0.03)
+                fl_pct = 0.08 if near_fair else 0.05
+                fl_max = 4000 if near_fair else 2200
+                total_mains_stake = _apply_safe_floor_mains(floor_pct=fl_pct, max_floor=fl_max)
                 projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
                 logger.info(
                     f"📐 [KellyFloor] {streamer} '{analysis.get('title')}' p_est={p_est:.2f} @ eff={effective_odds:.2f}x (raw={projected_odds:.2f}x, "
-                    f"EV={ev_edge*100:+.1f}%) — placing disciplined floor={total_mains_stake:,} (mode={capture_mode}, no skip)"
+                    f"EV={ev_edge*100:+.1f}%) — placing {'growth' if near_fair else 'chalk'}-floor={total_mains_stake:,} (mode={capture_mode}, no skip)"
                 )
             else:
                 kelly_full = ev_edge / max(0.25, effective_odds - 1.0)
-                kelly_pct = max(0.03, 0.45 * kelly_full)
+                kelly_pct = max(0.05, 0.70 * kelly_full)
                 prev_stake = total_mains_stake
                 new_stake = 0
                 for _, items in main_batches.items():
@@ -1652,21 +1681,31 @@ class MasterCrossBetEngine:
                         rank_n = int(main_meta[it["alias"]].get("rank", 1) or 1)
                         if bal >= 3000:
                             if freq_profile.get("loss_brake_active"):
-                                max_bank_pct = 0.16 if strong_recovery_spot else 0.13
+                                max_bank_pct = 0.18 if strong_recovery_spot else 0.14
                             else:
-                                max_bank_pct = 0.18 if bal < 45000 else 0.24
-                            kelly_cap = max(1000, int(bal * min(max_bank_pct, kelly_pct)))
+                                max_bank_pct = 0.22 if bal < 45000 else 0.26
+                            kelly_cap = max(1500, int(bal * min(max_bank_pct, kelly_pct)))
                             recover_need = max(0, peak_bal - bal) if rank_n == 1 else 0
-                            profit_aim = max(1200, int(bal * 0.12))
-                            target_net_profit = int((recover_need * 0.45) + profit_aim)
+                            profit_aim = max(1500, int(bal * 0.15))
+                            target_net_profit = int((recover_need * 0.55) + profit_aim)
                             recovery_stake = int(target_net_profit / max(0.20, effective_odds - 1.0))
-                            min_floor_rec = min(kelly_cap, max(1000, int(bal * 0.08)))
-                            rec_cap = min(kelly_cap, max(min_floor_rec, recovery_stake))
-                            if it["amount"] > rec_cap:
-                                it["amount"] = rec_cap
-                                main_meta[it["alias"]]["amount"] = rec_cap
+                            # On strong +EV (>+4%), guarantee at least 12% of bankroll (within max_bank_pct) and size UP cleanly if safe
+                            min_pct = 0.12 if ev_edge >= 0.04 else 0.08
+                            floor_ev = min(int(bal * max_bank_pct), max(1500, int(bal * min_pct)))
+                            rec_cap = max(floor_ev, min(kelly_cap, recovery_stake))
+                            s_cap_i = main_meta[it["alias"]].get("surplus_cap")
+                            nxt_i = _next_reward_target(streamer, bal)
+                            near_fin_i = bool(s_cap_i is None and nxt_i and (nxt_i - bal) <= 3000)
+                            if near_fin_i:
+                                rec_cap = min(rec_cap, max(1000, min(1500, max(10, nxt_i - bal) + 400)))
+                            if s_cap_i is not None:
+                                rec_cap = min(rec_cap, s_cap_i)
+                            if it["amount"] > rec_cap or (ev_edge >= 0.04 and rank_n == 1 and it["amount"] < rec_cap and s_cap_i is None and not near_fin_i):
+                                target_amt = min(bal, 12000, rec_cap) if it["amount"] < rec_cap else rec_cap
+                                it["amount"] = target_amt
+                                main_meta[it["alias"]]["amount"] = target_amt
                         new_stake += it["amount"]
-                if new_stake < prev_stake:
+                if new_stake != prev_stake:
                     total_mains_stake = new_stake
                     projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
 
