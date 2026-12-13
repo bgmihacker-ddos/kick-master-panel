@@ -1307,8 +1307,8 @@ class MasterCrossBetEngine:
                     # 50/50 / uncertain market: meaningful 8% stake (2k-4.5k on funded Lead Main) while Feeders push +EV
                     amt = max(2000, min(4500, int(balance * 0.08))) if (rank_idx == 0 and balance >= 3000) else max(10, min(600, int(balance * 0.06)))
                 elif strategy == "side_odds_pump":
-                    # Side Flip 5x-10x Mode: bet up to 10,000 per Main, capping at 25% of bankroll while rebuilding (<40k)
-                    bankroll_side_cap = max(4000, int(balance * 0.25)) if balance >= 4000 else balance
+                    # Side Flip 10x-20x Mode: bet up to 10,000 per Main (22% of bankroll while rebuilding so Side odds hit 10x-20x)
+                    bankroll_side_cap = max(2500, int(balance * 0.22)) if balance >= 2500 else balance
                     base_side = min(balance, 10000, bankroll_side_cap)
                     if surplus_cap is not None:
                         base_side = min(base_side, surplus_cap)
@@ -1402,7 +1402,7 @@ class MasterCrossBetEngine:
                     amt = max(10, min(self.max_feeder_bet, int(balance * self.feeder_bet_pct)))
                 elif strategy == "side_odds_pump":
                     out_id, out_title, role = feeder_id, feeder_title, "SIDE_ODDS_PUMP"
-                    amt = max(10, min(balance, 15000, int(balance * 0.90)))
+                    amt = max(10, min(balance, 50000, int(balance * 0.98)))
                 elif force_odds_pump:
                     # Unlock full opposite-side Feeder firepower (up to 92% / 15k) to lift low Kick odds toward +EV
                     out_id, out_title, role = feeder_id, feeder_title, "ODDS_ADJUST_PUMP"
@@ -1446,36 +1446,31 @@ class MasterCrossBetEngine:
                     opp_pump += amt
                 orders.append((acc, out_id, out_title, role, amt))
 
+            def _scale_opp_orders(target_opp: int):
+                if target_opp < 50:
+                    return [], hero_pump, 0
+                scale = target_opp / opp_pump
+                scaled_orders = []
+                new_opp_pump = 0
+                for acc, oid, otitle, role, amt in orders:
+                    s_amt = int(amt * scale)
+                    if s_amt >= 10:
+                        scaled_orders.append((acc, oid, otitle, role, s_amt))
+                        new_opp_pump += s_amt
+                return scaled_orders, hero_pump, new_opp_pump
+
             if strategy == "side_odds_pump" and opp_pump > 0:
-                # Cap opposite feeder pump cleanly at ~10.0x target Hero odds so spare feeder pts survive
+                # Pump opposite feeders aggressively toward ~22.0x so settled Kick odds stay 10x-20x even after late chat bets
                 hero_side_total = max(1, hero_pool_pts + mains_stake_val + hero_pump)
-                needed_for_10x = max(0, int(9.0 * hero_side_total) - feeder_pool_pts)
-                if opp_pump > needed_for_10x:
-                    if needed_for_10x < 50:
-                        return [], hero_pump, 0
-                    scale = needed_for_10x / opp_pump
-                    scaled_orders = []
-                    new_opp_pump = 0
-                    for acc, oid, otitle, role, amt in orders:
-                        s_amt = int(amt * scale)
-                        if s_amt >= 10:
-                            scaled_orders.append((acc, oid, otitle, role, s_amt))
-                            new_opp_pump += s_amt
-                    return scaled_orders, hero_pump, new_opp_pump
+                needed_for_22x = max(0, int(21.0 * hero_side_total) - feeder_pool_pts)
+                if opp_pump > needed_for_22x:
+                    return _scale_opp_orders(needed_for_22x)
             elif force_odds_pump and opp_pump > 0:
                 # Trim proportionally only if full pump overshoots +EV cushion (keeps surplus feeders when pool is small)
                 hero_side_total = max(1, hero_pool_pts + mains_stake_val + hero_pump)
                 needed_for_ev = max(0, int((ev_cushion_raw - 1.0) * hero_side_total) - feeder_pool_pts)
                 if opp_pump > needed_for_ev >= 50:
-                    scale = needed_for_ev / opp_pump
-                    scaled_orders = []
-                    new_opp_pump = 0
-                    for acc, oid, otitle, role, amt in orders:
-                        s_amt = int(amt * scale)
-                        if s_amt >= 10:
-                            scaled_orders.append((acc, oid, otitle, role, s_amt))
-                            new_opp_pump += s_amt
-                    return scaled_orders, hero_pump, new_opp_pump
+                    return _scale_opp_orders(needed_for_ev)
             return orders, hero_pump, opp_pump
 
         planned_feeders, est_hero_feed, est_opp_feed = _plan_feeder_orders(total_mains_stake, capture_ratio)
