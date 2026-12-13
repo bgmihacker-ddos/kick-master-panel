@@ -120,7 +120,7 @@ _REWARD_MILESTONES: Dict[str, List[int]] = {
     "harshkhelraay": [120000],            # Direct full-speed chase to 120k (2k VP), hard-lock >=120k
     "hydraflick": [70000],                # 1000 Valorant Points — hard-lock >=70k
     "s8ul_sid": [90000, 180000],          # Lock 92.25k floor -> farm surplus to 180k (1000 gpay), hard-lock >=180k
-    "nonstopgaming": [155111, 180333, 300000],
+    "nonstopgaming": [180333, 300000],     # Chase 180,333 directly -> lock buffer there -> chase 300k
     "sikhwarrior": [50000],
     "soulzeref": [100000],                # Valorant Points Redeem — hard-lock >=100k
     "pinkcess": [250000],
@@ -130,6 +130,7 @@ _REWARD_MILESTONES: Dict[str, List[int]] = {
 # Notify-only checkpoints (alerts Telegram without locking/stopping the chase toward _REWARD_MILESTONES)
 _NOTIFY_MILESTONES: Dict[str, List[int]] = {
     "harshkhelraay": [80000],
+    "nonstopgaming": [155111],
 }
 
 
@@ -247,13 +248,21 @@ class StreamerLearningTracker:
             if entry.get("win_rate") is None:
                 entry["win_rate"] = _SEEDED_STREAMER_PRIORS[s_name]["win_rate"]
 
-    def update_peak_balance(self, streamer: str, lead_balance: int, recent_loss_exposure: int = 0) -> int:
+    def update_peak_balance(self, streamer: str, lead_balance: int, recent_loss_exposure: int = 0, lead_alias: Optional[str] = None) -> int:
         """Tracks high-water balance and auto-resets peak/streak when a manual VP/UPI redemption drop occurs."""
         key = streamer.lower()
         entry = self.data.setdefault(key, self._default_entry(key))
+        prev_alias = entry.get("last_lead_alias")
         prev_bal = int(entry.get("last_lead_balance", 0) or 0)
         peak = int(entry.get("peak_balance", 0) or 0)
         entry["last_lead_balance"] = int(lead_balance)
+        if lead_alias:
+            entry["last_lead_alias"] = lead_alias
+        # If Lead Main rotated to a different account (e.g. #1 locked on milestone), re-anchor peak cleanly without faking RedeemDetected
+        if prev_alias and lead_alias and prev_alias != lead_alias:
+            entry["peak_balance"] = int(lead_balance)
+            self._save()
+            return int(lead_balance)
         if prev_bal >= 45000 and (prev_bal - lead_balance) >= 40000 and (prev_bal - lead_balance) > (recent_loss_exposure + 25000):
             entry["peak_balance"] = int(lead_balance)
             entry["consecutive_losses"] = 0
@@ -1256,11 +1265,15 @@ class MasterCrossBetEngine:
             for b in (h_rec.get("bets") or [])
             if b.get("role") == "PRIMARY_HERO_COLLECTOR"
         )
+        # Keep unlocked growth accounts (or surplus >= 8k) ahead of tiny-surplus locked accounts so Rank #1 never stalls
+        eligible_mains.sort(key=lambda p: (0 if (p[1] is None or p[1] >= 8000) else 1, -p[0].get("actual_pts", 0)))
+
         if eligible_mains and strategy != "random_gamble":
-            lead_bal = eligible_mains[0][0].get("actual_pts", 0)
-            peak_bal = self.learning_tracker.update_peak_balance(streamer, lead_bal, recent_loss_exposure=recent_loss_exposure)
+            lead_acc_0, lead_surplus_0 = eligible_mains[0]
+            lead_bal = lead_acc_0.get("actual_pts", 0)
+            peak_bal = self.learning_tracker.update_peak_balance(streamer, lead_bal, recent_loss_exposure=recent_loss_exposure, lead_alias=lead_acc_0.get("alias"))
             target_cost = _next_reward_target(streamer, lead_bal)
-            if target_cost and lead_bal >= int(target_cost * 0.75):
+            if lead_surplus_0 is None and target_cost and lead_bal >= int(target_cost * 0.75):
                 solo_finish_target = target_cost
                 eligible_mains = eligible_mains[:1]
         else:
