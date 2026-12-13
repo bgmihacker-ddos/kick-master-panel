@@ -855,7 +855,7 @@ class MasterCrossBetEngine:
             h_pts = int(higher_pool.get("total_vote_amount", 0) or 0)
             tot_side_pts = max(1, total_points)
             heavy_share_pct = (h_pts / tot_side_pts * 100.0) if tot_side_pts > 0 else 50.0
-            if total_voters >= 10 and heavy_share_pct >= 75.0:
+            if total_voters >= 25 and heavy_share_pct >= 90.0:
                 return higher_pool, lower_pool, "consensus_funnel", round(heavy_share_pct, 1), "SIDE_STREAM_CONFIRMED", 1.0, heavy_share_pct, None
             return lower_pool, higher_pool, "side_odds_pump", 50.0, "SIDE_ODDS_PUMP", 1.0, watcher_pts_edge, None
 
@@ -1307,8 +1307,8 @@ class MasterCrossBetEngine:
                     # 50/50 / uncertain market: meaningful 8% stake (2k-4.5k on funded Lead Main) while Feeders push +EV
                     amt = max(2000, min(4500, int(balance * 0.08))) if (rank_idx == 0 and balance >= 3000) else max(10, min(600, int(balance * 0.06)))
                 elif strategy == "side_odds_pump":
-                    # Side Flip 10x-20x Mode: bet up to 10,000 per Main (22% of bankroll while rebuilding so Side odds hit 10x-20x)
-                    bankroll_side_cap = max(2500, int(balance * 0.22)) if balance >= 2500 else balance
+                    # Side Flip Big-Win Mode: 3,000 minimum (or 22% up to 10,000) on lighter Hero side + 100% Feeders on opposite
+                    bankroll_side_cap = max(3000, int(balance * 0.22)) if balance >= 3000 else balance
                     base_side = min(balance, 10000, bankroll_side_cap)
                     if surplus_cap is not None:
                         base_side = min(base_side, surplus_cap)
@@ -1402,7 +1402,7 @@ class MasterCrossBetEngine:
                     amt = max(10, min(self.max_feeder_bet, int(balance * self.feeder_bet_pct)))
                 elif strategy == "side_odds_pump":
                     out_id, out_title, role = feeder_id, feeder_title, "SIDE_ODDS_PUMP"
-                    amt = max(10, min(balance, 50000, int(balance * 0.98)))
+                    amt = balance
                 elif force_odds_pump:
                     # Unlock full opposite-side Feeder firepower (up to 92% / 15k) to lift low Kick odds toward +EV
                     out_id, out_title, role = feeder_id, feeder_title, "ODDS_ADJUST_PUMP"
@@ -1459,14 +1459,8 @@ class MasterCrossBetEngine:
                         new_opp_pump += s_amt
                 return scaled_orders, hero_pump, new_opp_pump
 
-            if strategy == "side_odds_pump" and opp_pump > 0:
-                # Pump opposite feeders aggressively toward ~22.0x so settled Kick odds stay 10x-20x even after late chat bets
-                hero_side_total = max(1, hero_pool_pts + mains_stake_val + hero_pump)
-                needed_for_22x = max(0, int(21.0 * hero_side_total) - feeder_pool_pts)
-                if opp_pump > needed_for_22x:
-                    return _scale_opp_orders(needed_for_22x)
-            elif force_odds_pump and opp_pump > 0:
-                # Trim proportionally only if full pump overshoots +EV cushion (keeps surplus feeders when pool is small)
+            if force_odds_pump and opp_pump > 0:
+                # Trim proportionally only if full pump overshoots +EV cushion (side_odds_pump never trims — pumps ALL feeders!)
                 hero_side_total = max(1, hero_pool_pts + mains_stake_val + hero_pump)
                 needed_for_ev = max(0, int((ev_cushion_raw - 1.0) * hero_side_total) - feeder_pool_pts)
                 if opp_pump > needed_for_ev >= 50:
@@ -1639,7 +1633,7 @@ class MasterCrossBetEngine:
             total_mains_stake = 0
             main_batches = {}
             eligible_mains = []
-        elif hero_pool_pts > 0 and effective_odds < min_ev_odds and total_mains_stake > 0:
+        elif strategy != "side_odds_pump" and hero_pool_pts > 0 and effective_odds < min_ev_odds and total_mains_stake > 0:
             dilute_live = 0.92 if (strategy not in ("controlled_funnel", "side_odds_pump", "random_gamble") and hero_pool_pts >= 20000) else 1.0
             req_raw = min_ev_odds / dilute_live
             feeder_total = feeder_pool_pts + rem_opp_feed
@@ -1899,7 +1893,7 @@ class MasterCrossBetEngine:
             multi_inflight = len(self._inflight_streamers) > 1
             active_post_batches = {
                 w: items for w, items in post_main_feeder_batches.items()
-                if not (multi_inflight and w in main_workers)
+                if not (multi_inflight and strategy != "side_odds_pump" and w in main_workers)
             }
             if active_post_batches:
                 p3_tasks = [dispatch_worker_feeders(w, items) for w, items in active_post_batches.items()]
