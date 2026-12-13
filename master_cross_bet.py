@@ -125,6 +125,7 @@ _REWARD_MILESTONES: Dict[str, List[int]] = {
     "soulzeref": [100000],                # Valorant Points Redeem — hard-lock >=100k
     "pinkcess": [250000],
     "binks69": [500000],                  # VP — hard-lock >=500k
+    "vanshajsingh": [100000],             # VALORANT POINTS (2K) — hard-lock >=100k
 }
 
 # Notify-only checkpoints (alerts Telegram without locking/stopping the chase toward _REWARD_MILESTONES)
@@ -615,7 +616,7 @@ class MasterCrossBetEngine:
         self.min_consensus_pct = float(self.config.get("min_consensus_pct", 55.0))
         self.target_streamers = self.config.get("streamers", [
             "harshkhelraay", "s8ul_sid", "hydraflick", "nonstopgaming",
-            "sikhwarrior", "soulzeref", "sherlock", "pinkcess", "binks69"
+            "sikhwarrior", "soulzeref", "sherlock", "pinkcess", "binks69", "vanshajsingh"
         ])
 
         self.processed_predictions = set()
@@ -987,7 +988,7 @@ class MasterCrossBetEngine:
             if len(self._pred_watcher_picks) > 250:
                 self._pred_watcher_picks = dict(list(self._pred_watcher_picks.items())[-125:])
 
-        br_val_streamers = ["soulaman", "s8ul_sid", "binks69", "nonstopgaming", "mortal", "hydraflick", "harshkhelraay", "klurge", "pinkcess"]
+        br_val_streamers = ["soulaman", "s8ul_sid", "binks69", "nonstopgaming", "mortal", "hydraflick", "harshkhelraay", "klurge", "pinkcess", "vanshajsingh"]
         stunt_kws = ["chicken", "wwcd", "booyah", "6/6", "#1", "ace", "3k", "4k", "5k", "headshot", "top 1"]
         is_stunt_challenge = (
             any(kw in title_lower for kw in stunt_kws)
@@ -1228,7 +1229,7 @@ class MasterCrossBetEngine:
         freq_mult = float(freq_profile["bet_multiplier"])
         vp_upi_priority = streamer.lower() in {
             "harshkhelraay", "s8ul_sid", "hydraflick", "nonstopgaming",
-            "soulzeref", "klurge", "binks69", "soulaman", "mortal", "sikhwarrior", "barisg", "levo"
+            "soulzeref", "klurge", "binks69", "soulaman", "mortal", "sikhwarrior", "barisg", "levo", "vanshajsingh"
         }
 
         # Precompute Tiered Main amounts + Reward Lock Shield + +EV Odds Guard
