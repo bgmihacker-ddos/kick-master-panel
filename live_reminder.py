@@ -21,7 +21,7 @@ class LiveChatReminder:
         self.streamer: str = (ac.get("streamer") or "nonstopgaming").strip().lower()
         self.account_alias: str = (ac.get("account_alias") or "3 nand 549").strip()
         self.message: str = (ac.get("message") or "").strip()
-        self.interval_seconds: int = max(30, int(ac.get("interval_seconds", 300) or 300))
+        self.interval_seconds: int = max(1, int(ac.get("interval_seconds", 300) or 300))
 
         heroes = (config.get("CrossBet") or {}).get("hero_accounts") or {}
         self._hero_accounts: Dict[str, Any] = heroes
@@ -90,7 +90,7 @@ class LiveChatReminder:
         if message is not None and str(message).strip():
             self.message = str(message).strip()
         if interval_seconds is not None:
-            self.interval_seconds = max(30, int(interval_seconds))
+            self.interval_seconds = max(1, int(interval_seconds))
 
     def _send_telegram(self, text: str):
         if not (self.tg_enabled and self.tg_token and self.tg_chat_id):
@@ -210,7 +210,7 @@ class LiveChatReminder:
                                 f"Streamer: <code>{self.streamer}</code> (LIVE)\n"
                                 f"Account: <b>{self.account_alias}</b>\n"
                                 f"Message: <code>{self.message}</code>\n"
-                                f"Interval: every {self.interval_seconds // 60} min"
+                                f"Interval: every {self.interval_seconds}s"
                             )
                     else:
                         self.last_status = f"HTTP_{code}"
@@ -222,7 +222,8 @@ class LiveChatReminder:
                                 f"⚠️ <b>Auto-Comment Blocked ({code})</b> on <code>{self.streamer}</code> "
                                 f"({self.account_alias}): <code>{(self.last_error or '')[:140]}</code>"
                             )
-                await asyncio.sleep(15)
+                remaining_s = max(1, int(self.interval_seconds - (time.time() - self._last_sent_ts)))
+                await asyncio.sleep(min(15, remaining_s))
             except asyncio.CancelledError:
                 break
             except Exception as e:
