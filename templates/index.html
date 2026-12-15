@@ -538,6 +538,43 @@
       </div>
     </div>
 
+    <!-- LIVE CHAT AUTO-COMMENT -->
+    <div class="card" style="margin-bottom: 24px;">
+      <div class="card-title">
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+          <span>💬 Live Chat Auto-Comment</span>
+          <span style="font-size: 11px; color: var(--text-muted); font-weight: 500;" id="acMetaLabel">Sent: 0 &bull; Status: IDLE</span>
+        </div>
+        <span class="tag-idle" id="acStatusBadge">LOADING</span>
+      </div>
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 12px;">
+        <div>
+          <label style="display:block; font-size:11px; color:var(--text-muted); margin-bottom:4px;">Streamer</label>
+          <input type="text" id="acStreamer" class="search-input" style="width:100%;" placeholder="nonstopgaming" oninput="acDirty=true">
+        </div>
+        <div>
+          <label style="display:block; font-size:11px; color:var(--text-muted); margin-bottom:4px;">Account</label>
+          <select id="acAccount" class="search-input" style="width:100%;" onchange="acDirty=true">
+            <option value="3 nand 549">3 nand 549</option>
+          </select>
+        </div>
+        <div>
+          <label style="display:block; font-size:11px; color:var(--text-muted); margin-bottom:4px;">Interval (seconds, min 30)</label>
+          <input type="number" id="acInterval" class="search-input" style="width:100%;" min="30" step="30" placeholder="300" oninput="acDirty=true">
+        </div>
+      </div>
+      <div style="margin-bottom: 12px;">
+        <label style="display:block; font-size:11px; color:var(--text-muted); margin-bottom:4px;">Message</label>
+        <input type="text" id="acMessage" class="search-input" style="width:100%;" placeholder="my 300 upi redeem is pending upi patelnand@fam" oninput="acDirty=true">
+      </div>
+      <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+        <button class="btn btn-primary" onclick="saveAutoComment()" style="padding: 8px 14px; font-size: 12px;">💾 Save Changes</button>
+        <button class="btn btn-secondary" id="acToggleBtn" onclick="toggleAutoComment()" style="padding: 8px 14px; font-size: 12px;">⏸️ Turn OFF</button>
+        <button class="btn btn-secondary" onclick="sendAutoCommentNow()" style="padding: 8px 14px; font-size: 12px;">📨 Send Now</button>
+        <span id="acFeedback" style="font-size: 12px; color: var(--text-muted);"></span>
+      </div>
+    </div>
+
     <!-- UNIFIED ACCOUNTS TABLE -->
     <div class="table-container">
       <div class="table-header-bar">
@@ -619,6 +656,9 @@
 
         // 4.5 Render auto redeem
         renderRewards(statsRes.auto_redeem);
+
+        // 4.6 Render live chat auto-comment
+        renderAutoComment(statsRes.auto_comment);
 
       } catch (e) {
         console.error('Stats refresh error:', e);
@@ -855,6 +895,99 @@
         `;
         tbody.appendChild(tr);
       });
+    }
+
+    let acInitialized = false;
+    let acDirty = false;
+    let acCurrentEnabled = true;
+
+    function renderAutoComment(ac) {
+      if (!ac) return;
+      acCurrentEnabled = !!ac.enabled;
+
+      const badge = document.getElementById('acStatusBadge');
+      const meta = document.getElementById('acMetaLabel');
+      const toggleBtn = document.getElementById('acToggleBtn');
+      const streamerEl = document.getElementById('acStreamer');
+      const accountEl = document.getElementById('acAccount');
+      const intervalEl = document.getElementById('acInterval');
+      const msgEl = document.getElementById('acMessage');
+
+      if (badge) {
+        badge.className = ac.enabled ? 'tag-live' : 'tag-idle';
+        const liveTxt = ac.is_live ? 'LIVE' : 'OFFLINE';
+        badge.innerText = ac.enabled ? `ON (${liveTxt})` : 'OFF';
+      }
+      if (meta) {
+        const lastTxt = ac.last_sent_utc ? ` • Last: ${ac.last_sent_utc} UTC` : '';
+        const errTxt = ac.last_error ? ` • Err: ${ac.last_error}` : '';
+        meta.innerText = `Sent: ${ac.sent_count || 0} • ${ac.last_status || 'IDLE'}${lastTxt}${errTxt}`;
+      }
+      if (toggleBtn) {
+        toggleBtn.innerText = ac.enabled ? '⏸️ Turn OFF' : '▶️ Turn ON';
+      }
+
+      if (accountEl && Array.isArray(ac.available_accounts) && ac.available_accounts.length > 0 && accountEl.options.length <= 1) {
+        accountEl.innerHTML = ac.available_accounts
+          .map(al => `<option value="${al}">${al}</option>`)
+          .join('');
+      }
+
+      const activeId = document.activeElement ? document.activeElement.id : '';
+      const editing = ['acStreamer', 'acAccount', 'acInterval', 'acMessage'].includes(activeId);
+      if (!acInitialized || (!editing && !acDirty)) {
+        if (streamerEl) streamerEl.value = ac.streamer || 'nonstopgaming';
+        if (accountEl && ac.account_alias) accountEl.value = ac.account_alias;
+        if (intervalEl) intervalEl.value = ac.interval_seconds || 300;
+        if (msgEl) msgEl.value = ac.message || '';
+        acInitialized = true;
+      }
+    }
+
+    async function _postAutoComment(payload, feedbackMsg) {
+      const fb = document.getElementById('acFeedback');
+      if (fb) { fb.style.color = 'var(--text-muted)'; fb.innerText = 'Saving...'; }
+      try {
+        const res = await fetch('/api/autocomment', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }).then(r => r.json());
+        if (res.success && res.status) {
+          acInitialized = false;
+          acDirty = false;
+          renderAutoComment(res.status);
+          if (fb) { fb.style.color = 'var(--kick-green)'; fb.innerText = feedbackMsg; }
+        } else {
+          if (fb) { fb.style.color = 'var(--accent-red, #f85149)'; fb.innerText = res.error || (res.send_result && res.send_result.text) || 'Failed'; }
+        }
+      } catch (e) {
+        if (fb) { fb.style.color = 'var(--accent-red, #f85149)'; fb.innerText = 'Error: ' + e; }
+      }
+    }
+
+    function saveAutoComment() {
+      _postAutoComment({
+        streamer: document.getElementById('acStreamer').value.trim(),
+        account_alias: document.getElementById('acAccount').value,
+        interval_seconds: parseInt(document.getElementById('acInterval').value, 10) || 300,
+        message: document.getElementById('acMessage').value.trim()
+      }, '✅ Updated!');
+    }
+
+    function toggleAutoComment() {
+      const nextState = !acCurrentEnabled;
+      _postAutoComment({ enabled: nextState }, nextState ? '▶️ Turned ON' : '⏸️ Turned OFF');
+    }
+
+    function sendAutoCommentNow() {
+      _postAutoComment({
+        streamer: document.getElementById('acStreamer').value.trim(),
+        account_alias: document.getElementById('acAccount').value,
+        interval_seconds: parseInt(document.getElementById('acInterval').value, 10) || 300,
+        message: document.getElementById('acMessage').value.trim(),
+        send_now: true
+      }, '📨 Sent to Kick chat!');
     }
 
     async function triggerManualBet() {

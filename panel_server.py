@@ -192,12 +192,13 @@ class PanelServer:
             return web.json_response({"success": False, "error": "not initialized"}, status=404)
         try:
             body = await request.json()
-            if "enabled" in body:
-                self.live_reminder.enabled = bool(body["enabled"])
-            if "message" in body and str(body["message"]).strip():
-                self.live_reminder.message = str(body["message"]).strip()
-            if "interval_seconds" in body:
-                self.live_reminder.interval_seconds = max(30, int(body["interval_seconds"]))
+            self.live_reminder.update_settings(
+                enabled=body.get("enabled") if "enabled" in body else None,
+                streamer=body.get("streamer") if "streamer" in body else None,
+                account_alias=body.get("account_alias") if "account_alias" in body else None,
+                message=body.get("message") if "message" in body else None,
+                interval_seconds=body.get("interval_seconds") if "interval_seconds" in body else None,
+            )
             if body.get("send_now"):
                 res = await self.live_reminder.send_once_now()
                 return web.json_response({"success": res.get("success", False), "send_result": res, "status": self.live_reminder.status_dict()})

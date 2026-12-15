@@ -24,6 +24,7 @@ class LiveChatReminder:
         self.interval_seconds: int = max(30, int(ac.get("interval_seconds", 300) or 300))
 
         heroes = (config.get("CrossBet") or {}).get("hero_accounts") or {}
+        self._hero_accounts: Dict[str, Any] = heroes
         self.token: Optional[str] = ac.get("token") or (heroes.get(self.account_alias) or {}).get("token")
 
         tg = config.get("Telegram") or {}
@@ -49,6 +50,7 @@ class LiveChatReminder:
             "enabled": self.enabled,
             "streamer": self.streamer,
             "account_alias": self.account_alias,
+            "available_accounts": list(self._hero_accounts.keys()),
             "message": self.message,
             "interval_seconds": self.interval_seconds,
             "is_live": self.is_live,
@@ -58,6 +60,37 @@ class LiveChatReminder:
             "last_status": self.last_status,
             "last_error": self.last_error,
         }
+
+    def update_settings(
+        self,
+        enabled: Optional[bool] = None,
+        streamer: Optional[str] = None,
+        account_alias: Optional[str] = None,
+        message: Optional[str] = None,
+        interval_seconds: Optional[int] = None,
+    ):
+        if enabled is not None:
+            self.enabled = bool(enabled)
+        if streamer is not None and str(streamer).strip():
+            new_s = str(streamer).strip().lower()
+            if new_s != self.streamer:
+                self.streamer = new_s
+                self.chatroom_id = None
+                self.is_live = False
+                self._last_sent_ts = 0.0
+                self._notified_this_stream = False
+                self._error_notified = False
+        if account_alias is not None and str(account_alias).strip():
+            al = str(account_alias).strip()
+            tok = (self._hero_accounts.get(al) or {}).get("token")
+            if tok:
+                self.account_alias = al
+                self.token = tok
+                self._error_notified = False
+        if message is not None and str(message).strip():
+            self.message = str(message).strip()
+        if interval_seconds is not None:
+            self.interval_seconds = max(30, int(interval_seconds))
 
     def _send_telegram(self, text: str):
         if not (self.tg_enabled and self.tg_token and self.tg_chat_id):
