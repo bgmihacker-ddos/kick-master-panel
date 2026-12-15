@@ -13,6 +13,7 @@ from loguru import logger
 from worker_client import WorkerNodeClient
 from master_cross_bet import MasterCrossBetEngine
 from master_auto_redeem import MasterAutoRedeem
+from live_reminder import LiveChatReminder
 from panel_server import PanelServer
 
 # Configure logger
@@ -133,6 +134,10 @@ async def main():
 
     auto_redeem_task = asyncio.create_task(auto_redeem_engine.run_loop(get_heroes_data, get_target_streamers))
 
+    # 2.6 Initialize Live Chat Reminder (posts pending redeem reminder when target streamer is live)
+    live_reminder = LiveChatReminder(config)
+    live_reminder_task = asyncio.create_task(live_reminder.run_loop())
+
     # 3. Initialize & Start Web Panel Server
     panel_port = int(os.environ.get("PORT", master_cfg.get("port", 8080)))
     panel_server = PanelServer(
@@ -141,7 +146,8 @@ async def main():
         workers=workers,
         cross_bet_engine=cross_bet_engine,
         auto_redeem_engine=auto_redeem_engine,
-        target_streamers=target_streamers
+        target_streamers=target_streamers,
+        live_reminder=live_reminder,
     )
     await panel_server.start()
 
@@ -165,6 +171,8 @@ async def main():
             cross_bet_task.cancel()
         if auto_redeem_task:
             auto_redeem_task.cancel()
+        if live_reminder_task:
+            live_reminder_task.cancel()
         await panel_server.stop()
         logger.info("Master Panel stopped cleanly.")
 

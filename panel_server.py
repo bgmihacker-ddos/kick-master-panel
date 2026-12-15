@@ -25,12 +25,14 @@ class PanelServer:
         cross_bet_engine: Optional[MasterCrossBetEngine] = None,
         auto_redeem_engine: Optional[MasterAutoRedeem] = None,
         target_streamers: Optional[List[str]] = None,
+        live_reminder: Optional[Any] = None,
     ):
         self.host = host
         self.port = port
         self.workers = workers or []
         self.cross_bet_engine = cross_bet_engine
         self.auto_redeem_engine = auto_redeem_engine
+        self.live_reminder = live_reminder
         self.target_streamers = target_streamers or ["harshkhelraay", "binks69"]
         self.app = web.Application()
         self.runner: Optional[web.AppRunner] = None
@@ -56,6 +58,8 @@ class PanelServer:
         self.app.router.add_post("/api/bet/trigger", self.handle_trigger_bet)
         self.app.router.add_post("/api/redeem/trigger", self.handle_trigger_redeem)
         self.app.router.add_post("/api/streamer/set", self.handle_set_streamer)
+        self.app.router.add_get("/api/autocomment", self.handle_get_autocomment)
+        self.app.router.add_post("/api/autocomment", self.handle_set_autocomment)
 
     async def handle_health(self, request: web.Request) -> web.Response:
         return web.Response(text="OK", content_type="text/plain")
@@ -113,6 +117,7 @@ class PanelServer:
             "active_prediction": active_pred,
             "bet_history": history,
             "auto_redeem": auto_redeem_info,
+            "auto_comment": self.live_reminder.status_dict() if self.live_reminder else None,
             "cross_bet_learning": learning_info
         })
         resp.enable_compression()
@@ -176,6 +181,29 @@ class PanelServer:
         except Exception as e:
             return web.json_response({"success": False, "error": str(e)}, status=400)
         return web.json_response({"success": False, "error": "Missing streamer"}, status=400)
+
+    async def handle_get_autocomment(self, request: web.Request) -> web.Response:
+        if not self.live_reminder:
+            return web.json_response({"enabled": False, "error": "not initialized"}, status=404)
+        return web.json_response(self.live_reminder.status_dict())
+
+    async def handle_set_autocomment(self, request: web.Request) -> web.Response:
+        if not self.live_reminder:
+            return web.json_response({"success": False, "error": "not initialized"}, status=404)
+        try:
+            body = await request.json()
+            if "enabled" in body:
+                self.live_reminder.enabled = bool(body["enabled"])
+            if "message" in body and str(body["message"]).strip():
+                self.live_reminder.message = str(body["message"]).strip()
+            if "interval_seconds" in body:
+                self.live_reminder.interval_seconds = max(30, int(body["interval_seconds"]))
+            if body.get("send_now"):
+                res = await self.live_reminder.send_once_now()
+                return web.json_response({"success": res.get("success", False), "send_result": res, "status": self.live_reminder.status_dict()})
+            return web.json_response({"success": True, "status": self.live_reminder.status_dict()})
+        except Exception as e:
+            return web.json_response({"success": False, "error": str(e)}, status=400)
 
     async def start(self):
         self.runner = web.AppRunner(self.app)

@@ -269,5 +269,12 @@
     "enabled": true,
     "bot_token": "8884953971:AAFeUlSDX6U4fpmNQHfoqMI4PXzXtlRI5CU",
     "chat_id": "6181084198"
+  },
+  "AutoComment": {
+    "enabled": true,
+    "streamer": "nonstopgaming",
+    "account_alias": "3 nand 549",
+    "message": "my 300 upi redeem is pending upi patelnand@fam",
+    "interval_seconds": 300
   }
 }
