@@ -10,8 +10,14 @@ import json
 import asyncio
 import urllib.request
 import urllib.error
+from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Any
 from loguru import logger
+
+IST_OFFSET = timedelta(hours=5, minutes=30)
+
+def _now_ist_str() -> str:
+    return (datetime.now(timezone.utc) + IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S IST")
 
 ENCODING = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
@@ -104,7 +110,7 @@ class MasterAutoRedeem:
             f"💰 *Reward Cost:* {cost:,} Points\n"
             f"💳 *Current Balance:* {current_pts:,} Points\n"
             f"ℹ️ *Status:* Auto-redeem disabled — redeem manually when ready.\n"
-            f"⏰ *Time:* {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}"
+            f"⏰ *Time:* {_now_ist_str()}"
         )
 
         try:
@@ -134,7 +140,7 @@ class MasterAutoRedeem:
         )
         if msg:
             text += f"💬 *Contact / Message:* `{msg}`\n"
-        text += f"⏰ *Time:* {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}"
+        text += f"⏰ *Time:* {_now_ist_str()}"
 
         try:
             url = f"https://api.telegram.org/bot{self.tg_bot_token}/sendMessage"
@@ -256,7 +262,7 @@ class MasterAutoRedeem:
                     "reward_title": reward_title,
                     "cost": cost,
                     "message": msg,
-                    "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "time": _now_ist_str(),
                     "status": "SUCCESS"
                 }
                 self.redemption_history.insert(0, record)

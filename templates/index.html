@@ -919,7 +919,8 @@
         badge.innerText = ac.enabled ? `ON (${liveTxt})` : 'OFF';
       }
       if (meta) {
-        const lastTxt = ac.last_sent_utc ? ` • Last: ${ac.last_sent_utc} UTC` : '';
+        const lastVal = ac.last_sent_ist || ac.last_sent_utc;
+        const lastTxt = lastVal ? ` • Last: ${lastVal} IST` : '';
         const errTxt = ac.last_error ? ` • Err: ${ac.last_error}` : '';
         meta.innerText = `Sent: ${ac.sent_count || 0} • ${ac.last_status || 'IDLE'}${lastTxt}${errTxt}`;
       }

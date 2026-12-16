@@ -228,6 +228,8 @@ class StreamerLearningTracker:
             "live_ticks": 0,
             "last_pred_utc": None,
             "last_live_utc": None,
+            "last_pred_ist": None,
+            "last_live_ist": None,
         }
 
     def _load(self):
@@ -306,6 +308,7 @@ class StreamerLearningTracker:
         hours[hr_key] = int(hours.get(hr_key, 0)) + 1
         entry["live_ticks"] = int(entry.get("live_ticks", 0)) + 1
         entry["last_live_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        entry["last_live_ist"] = ist_now.strftime("%Y-%m-%d %H:%M:%S IST")
         self._save(force=False)
 
     def record_prediction(self, streamer: str, pred_id: str):
@@ -325,6 +328,7 @@ class StreamerLearningTracker:
         entry["live_preds_seen"] = int(entry.get("live_preds_seen", 0)) + 1
         entry["last_pred_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         ist_now = datetime.now(timezone.utc) + IST_OFFSET
+        entry["last_pred_ist"] = ist_now.strftime("%Y-%m-%d %H:%M:%S IST")
         hr_key = str(ist_now.hour)
         hours = entry.setdefault("live_hours_ist", {})
         hours[hr_key] = max(1, int(hours.get(hr_key, 0)))
@@ -582,6 +586,8 @@ class StreamerLearningTracker:
             "peak_hours_ist": peak_hours_ist,
             "last_pred_utc": entry.get("last_pred_utc"),
             "last_live_utc": entry.get("last_live_utc"),
+            "last_pred_ist": entry.get("last_pred_ist"),
+            "last_live_ist": entry.get("last_live_ist"),
         }
 
     def summary(self, streamers: List[str]) -> Dict[str, Dict[str, Any]]:
@@ -1949,7 +1955,7 @@ class MasterCrossBetEngine:
             "actual_odds": actual_hero_odds,
             "actual_hero_pool": actual_hero_pool,
             "actual_feeder_pool": actual_opp_pool,
-            "timestamp": datetime.now().strftime("%H:%M:%S"),
+            "timestamp": (datetime.now(timezone.utc) + IST_OFFSET).strftime("%H:%M:%S"),
             "total_bets": len(executed_bets),
             "total_points": sum(b["amount"] for b in executed_bets),
             "bets": executed_bets

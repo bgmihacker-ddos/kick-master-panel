@@ -8,6 +8,7 @@ import asyncio
 import random
 import time
 import re
+from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional, Tuple
 from loguru import logger
 from worker_client import WorkerNodeClient
@@ -303,7 +304,7 @@ class CommentDispatcher:
                 self.recent_comments.pop(0)
 
         log_entry = {
-            "timestamp": time.strftime("%H:%M:%S"),
+            "timestamp": (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).strftime("%H:%M:%S"),
             "account": actual_account,
             "worker": target_worker.name,
             "streamer": streamer,

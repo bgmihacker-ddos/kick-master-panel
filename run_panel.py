@@ -7,8 +7,18 @@ Zero vision / zero chat bloat. Manages all worker miner instances centrally.
 import os
 import sys
 import json
+import time
 import asyncio
+from datetime import datetime
 from loguru import logger
+
+# Force Indian Standard Time (IST, UTC+5:30) across logs, datetime.now(), and strftime
+if hasattr(time, "tzset"):
+    os.environ["TZ"] = "Asia/Kolkata"
+    time.tzset()
+    if datetime.now().astimezone().utcoffset().total_seconds() != 19800:
+        os.environ["TZ"] = "IST-5:30"
+        time.tzset()
 
 from worker_client import WorkerNodeClient
 from master_cross_bet import MasterCrossBetEngine

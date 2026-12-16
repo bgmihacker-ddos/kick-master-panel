@@ -8,10 +8,12 @@ import time
 import json
 import asyncio
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional
 from curl_cffi import requests as cffi_requests
 from loguru import logger
+
+IST_OFFSET = timedelta(hours=5, minutes=30)
 
 
 class LiveChatReminder:
@@ -42,6 +44,7 @@ class LiveChatReminder:
         self.chatroom_id: Optional[int] = None
         self.sent_count: int = 0
         self.last_sent_utc: Optional[str] = None
+        self.last_sent_ist: Optional[str] = None
         self.last_status: str = "IDLE"
         self.last_error: Optional[str] = None
 
@@ -57,6 +60,7 @@ class LiveChatReminder:
             "chatroom_id": self.chatroom_id,
             "sent_count": self.sent_count,
             "last_sent_utc": self.last_sent_utc,
+            "last_sent_ist": self.last_sent_ist,
             "last_status": self.last_status,
             "last_error": self.last_error,
         }
@@ -151,7 +155,9 @@ class LiveChatReminder:
         if ok:
             self._last_sent_ts = time.time()
             self.sent_count += 1
-            self.last_sent_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            now_utc = datetime.now(timezone.utc)
+            self.last_sent_utc = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+            self.last_sent_ist = (now_utc + IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S")
             self.last_status = "SENT"
             self.last_error = None
         else:
@@ -196,7 +202,9 @@ class LiveChatReminder:
                     self._last_sent_ts = now
                     if code in (200, 201):
                         self.sent_count += 1
-                        self.last_sent_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                        now_utc = datetime.now(timezone.utc)
+                        self.last_sent_utc = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+                        self.last_sent_ist = (now_utc + IST_OFFSET).strftime("%Y-%m-%d %H:%M:%S")
                         self.last_status = "SENT"
                         self.last_error = None
                         self._error_notified = False
