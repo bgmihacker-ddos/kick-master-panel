@@ -120,7 +120,7 @@ def _classify_bet_category(title: str, outcomes: Optional[List[Dict[str, Any]]] 
 
 _REWARD_MILESTONES: Dict[str, List[int]] = {
     "harshkhelraay": [120000],            # Direct full-speed chase to 120k (2k VP), hard-lock >=120k
-    "hydraflick": [70000],                # 1000 Valorant Points — hard-lock >=70k
+    "hydraflick": [80000],                # 1000 Valorant Points — hard-lock >=80k (updated cost)
     "s8ul_sid": [90000, 180000],          # Lock 92.25k floor -> farm surplus to 180k (1000 gpay), hard-lock >=180k
     "nonstopgaming": [180333, 300000],     # Chase 180,333 directly -> lock buffer there -> chase 300k
     "soulzeref": [100000],                # Valorant Points Redeem — hard-lock >=100k
@@ -1122,6 +1122,7 @@ class MasterCrossBetEngine:
             "title": pred.get("title", ""),
             "streamer": streamer,
             "category": category,
+            "outcomes_count": len(outcomes),
             "duration": int(pred.get("duration", 60) or 60),
             "manual_self_by_outcome": manual_by_oid,
             "strategy": strategy,
@@ -1187,22 +1188,10 @@ class MasterCrossBetEngine:
         other_accs = [a for a in all_accounts if a["alias"] not in hero_aliases_set]
         executed_bets = []
 
-        # Refresh live Kick prediction pools + live Hero Kick balances simultaneously so odds & RewardLockShield use real-time data
+        # Refresh live Kick prediction pools + ALL Hero balances simultaneously so compounding & RewardLockShield are exact
         milestones = sorted(_REWARD_MILESTONES.get(streamer.lower(), []))
         min_milestone = milestones[0] if milestones else 0
         live_pred_task = asyncio.to_thread(self.fetch_streamer_prediction, streamer)
-
-        notify_cps = sorted(_NOTIFY_MILESTONES.get(streamer.lower(), []))
-        min_notify = notify_cps[0] if notify_cps else 0
-        near_mains = []
-        if (min_milestone > 0 or min_notify > 0) and hero_accs:
-            thresholds = []
-            if min_milestone > 0:
-                thresholds.append(int(min_milestone * 0.65))
-            if min_notify > 0:
-                thresholds.append(max(1000, min_notify - 3000))
-            near_threshold = min(thresholds)
-            near_mains = [h for h in hero_accs if h.get("actual_pts", 0) >= near_threshold]
 
         async def _refresh_main(h_obj: Dict[str, Any]):
             tok = self.hero_accounts_map.get(h_obj["alias"], {}).get("token")
@@ -1220,7 +1209,7 @@ class MasterCrossBetEngine:
 
         refresh_results = await asyncio.gather(
             live_pred_task,
-            *[_refresh_main(h) for h in near_mains],
+            *[_refresh_main(h) for h in hero_accs],
             return_exceptions=True,
         )
         manual_by_oid = dict(analysis.get("manual_self_by_outcome") or {})
@@ -1298,7 +1287,7 @@ class MasterCrossBetEngine:
             lead_bal = lead_acc_0.get("actual_pts", 0)
             peak_bal = self.learning_tracker.update_peak_balance(streamer, lead_bal, recent_loss_exposure=recent_loss_exposure, lead_alias=lead_acc_0.get("alias"))
             target_cost = _next_reward_target(streamer, lead_bal)
-            if lead_surplus_0 is None and target_cost and lead_bal >= int(target_cost * 0.75):
+            if lead_surplus_0 is None and target_cost and lead_bal >= int(target_cost * 0.50):
                 solo_finish_target = target_cost
                 eligible_mains = eligible_mains[:1]
         else:
@@ -1571,7 +1560,9 @@ class MasterCrossBetEngine:
             and (not late_mains_only)
         )
         main_workers = {h["worker"] for h, _ in eligible_mains}
-        phase1_batches = {w: items for w, items in worker_batches.items() if use_two_phase and w not in main_workers}
+        non_main_feeder_workers = [w for w in worker_batches if use_two_phase and w not in main_workers]
+        late_reserve_workers = set(non_main_feeder_workers[-2:]) if len(non_main_feeder_workers) >= 5 else set()
+        phase1_batches = {w: items for w, items in worker_batches.items() if w in non_main_feeder_workers and w not in late_reserve_workers}
         post_main_feeder_batches = {w: items for w, items in worker_batches.items() if w not in phase1_batches}
 
         low_odds_guard = False
@@ -1759,8 +1750,27 @@ class MasterCrossBetEngine:
                     total_mains_stake = new_stake
                     projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
 
-        # Ensure funded Lead Main (>=3k) never fires a tiny <1k dust bet (unless capped by RewardLock surplus_cap)
-        if not low_odds_guard and eligible_mains:
+        # Ensure funded Lead Main (>=3k) never fires a tiny <1k dust bet — unless capped by RewardLock or chalk trap (<1.35x)
+        chalk_trap = bool(
+            projected_odds < 1.35
+            and strategy not in ("controlled_funnel", "statistical_edge")
+            and (freq_tier == "HIGH" or int(analysis.get("outcomes_count", 2) or 2) >= 3)
+        )
+        if not low_odds_guard and eligible_mains and chalk_trap:
+            new_tot_chalk = 0
+            for _, items in main_batches.items():
+                for it in items:
+                    if it["amount"] > 500:
+                        it["amount"] = 500
+                        main_meta[it["alias"]]["amount"] = 500
+                    new_tot_chalk += it["amount"]
+            if new_tot_chalk != total_mains_stake:
+                total_mains_stake = new_tot_chalk
+                projected_odds, effective_odds = _eval_post_odds(total_mains_stake)
+                logger.info(
+                    f"🛑 [ChalkTrapCap] {streamer}: {projected_odds:.2f}x < 1.35x ({freq_tier}) — capped Mains <= 500 (total={total_mains_stake:,})"
+                )
+        elif not low_odds_guard and eligible_mains:
             lead_al_chk = eligible_mains[0][0]["alias"]
             lead_w_chk = eligible_mains[0][0]["worker"]
             lead_bal_chk = int(main_meta[lead_al_chk].get("balance", 0) or 0)
@@ -1937,7 +1947,17 @@ class MasterCrossBetEngine:
             executed_bets.extend(main_res)
 
         if post_main_feeder_batches and not low_odds_guard:
+            # Anti-sniper late top-up: if non-Main feeder workers were held back and >= 11s remain, wait until T~8.5s
+            if late_reserve_workers and not late_mains_only:
+                rem_initial = int(analysis.get("remaining_seconds", 0) or 0)
+                rem_now = rem_initial - (time.time() - t_start)
+                if rem_now >= 11.5:
+                    wait_s = min(6.0, max(0.0, rem_now - 8.5))
+                    if wait_s > 0.3:
+                        logger.info(f"⏳ [LateFeederWave] {streamer}: holding {len(late_reserve_workers)} feeder workers {wait_s:.1f}s to block snipers...")
+                        await asyncio.sleep(wait_s)
             # Fix #5: If another channel is simultaneously inflight, skip Miner-2's ~15 feeders so Miner-2 stays clear for Mains
+            multi_inflight = len(self._inflight_streamers) > 1
             multi_inflight = len(self._inflight_streamers) > 1
             active_post_batches = {
                 w: items for w, items in post_main_feeder_batches.items()
@@ -2220,14 +2240,13 @@ class MasterCrossBetEngine:
             voters = analysis.get("total_voters", 0)
             strategy = analysis.get("strategy")
 
-            # Timer-first 35s user-wait window: wait ~35s on 60s+ bets for real public users,
-            # leaving ~25s for Phase 1 Feeders (<=7.5s) -> Live Odds Check -> Phase 3 Mains.
+            # Timer-first user-wait window: hold until ~20-26s left so late Phase-2/3 finishes inside T-10s away from snipers.
             if duration < 50:
                 late_remaining_trigger = max(16, int(duration * 0.58))
             elif duration <= 75:
-                late_remaining_trigger = max(23, duration - 35)
+                late_remaining_trigger = max(20, duration - 38)
             else:
-                late_remaining_trigger = max(25, min(32, duration - 35))
+                late_remaining_trigger = max(21, min(26, duration - 38))
 
             # Never skip predictions (>= 3s remaining); <13s fires Mains first so Phase 1 never misses lock
             if remaining < 13:
