@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Any
 from loguru import logger
 
 from worker_client import WorkerNodeClient
+from state_store import FleetStateStore
 
 IST_OFFSET = timedelta(hours=5, minutes=30)
 
@@ -195,12 +196,12 @@ _MAIN_TIER_PARAMS: Dict[str, Dict[int, tuple]] = {
 class StreamerLearningTracker:
     """Learns per-streamer active IST schedule & prediction frequency to pace bets dynamically."""
 
-    def __init__(self, stats_path: Optional[str] = None):
+    def __init__(self, stats_path: Optional[str] = None, initial_data: Optional[Dict[str, Any]] = None):
         self.stats_path = stats_path or os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
             "streamer_schedule_stats.json"
         )
-        self.data: Dict[str, Dict[str, Any]] = {}
+        self.data: Dict[str, Dict[str, Any]] = dict(initial_data) if isinstance(initial_data, dict) else {}
         self._last_live_mark: Dict[str, float] = {}
         self._last_save_ts: float = 0.0
         self._load()
@@ -233,7 +234,7 @@ class StreamerLearningTracker:
         }
 
     def _load(self):
-        if os.path.exists(self.stats_path):
+        if not self.data and os.path.exists(self.stats_path):
             try:
                 with open(self.stats_path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
@@ -602,9 +603,13 @@ class MasterCrossBetEngine:
         tg_bot: Optional[Any] = None
     ):
         self.workers = workers
-        self.config = config or {}
         self.tg_bot = tg_bot
-        self.learning_tracker = StreamerLearningTracker()
+        self.config = config or {}
+        self.tg_bot_token = self.config.get("tg_bot_token", "9139027889:AAFqdc3lsAYDH-9MEByjZlIdR6-KGbaBRhw")
+        self.tg_chat_id = self.config.get("tg_chat_id", "6181084198")
+        self.state_store = FleetStateStore(self.tg_bot_token, self.tg_chat_id)
+        restored_state = self.state_store.load()
+        self.learning_tracker = StreamerLearningTracker(initial_data=restored_state.get("learning"))
 
         self.enabled = self.config.get("enabled", True)
         self.hero_alias = self.config.get("hero_alias", "4 valo 01")
@@ -627,9 +632,9 @@ class MasterCrossBetEngine:
 
         self.processed_predictions = set()
         self.first_seen_predictions: Dict[str, float] = {}
-        self._pred_watcher_picks: Dict[str, Dict[str, str]] = {}
+        self._pred_watcher_picks: Dict[str, Dict[str, str]] = dict(restored_state.get("watcher_picks") or {})
         self._recently_live_preds: Dict[str, float] = {}
-        self._pending_resolutions: Dict[str, Dict[str, Any]] = {}
+        self._pending_resolutions: Dict[str, Dict[str, Any]] = dict(restored_state.get("pending") or {})
         self._inflight_streamers: set = set()
         self._dispatched_main_keys: set = set()
         self._main_dispatch_lock = asyncio.Lock()
@@ -639,13 +644,26 @@ class MasterCrossBetEngine:
                 extra_hero_users.add(str(v["username"]).lower())
         self._self_main_usernames = {"xyroplayzz"} | extra_hero_users
         self._milestone_notified: Dict[str, float] = {}
-        self.tg_bot_token = self.config.get("tg_bot_token", "9139027889:AAFqdc3lsAYDH-9MEByjZlIdR6-KGbaBRhw")
-        self.tg_chat_id = self.config.get("tg_chat_id", "6181084198")
         self._last_429_warn: float = 0.0
         self._thread_local = threading.local()
         self.active_prediction: Optional[Dict[str, Any]] = None
-        self.bet_history: List[Dict[str, Any]] = []
+        self.bet_history: List[Dict[str, Any]] = list(restored_state.get("history") or [])[:50]
+        for _h in self.bet_history:
+            if _h.get("prediction_id"):
+                self.processed_predictions.add(_h["prediction_id"])
         self._is_stopped = False
+
+    def _persist_state(self, force: bool = False):
+        try:
+            self.state_store.save_async(
+                self.learning_tracker.data,
+                self.bet_history,
+                self._pending_resolutions,
+                self._pred_watcher_picks,
+                force=force,
+            )
+        except Exception as e:
+            logger.debug(f"[StateStore] Persist dispatch notice: {e}")
 
     def _get_http_session(self):
         sess = getattr(self._thread_local, "sess", None)
@@ -1940,10 +1958,16 @@ class MasterCrossBetEngine:
             pass
 
         # Record in history
+        lead_placed_stake = max(
+            (int(b.get("amount", 0) or 0) for b in executed_bets if b.get("role") == "PRIMARY_HERO_COLLECTOR"),
+            default=0,
+        )
+        lead_alias_used = eligible_mains[0][0]["alias"] if eligible_mains else None
         history_record = {
             "prediction_id": pred_id,
             "title": analysis["title"],
             "streamer": streamer,
+            "category": analysis.get("category", "other"),
             "strategy": strategy,
             "confluence_mode": confluence_mode,
             "confluence_mult": confluence_mult,
@@ -1952,6 +1976,15 @@ class MasterCrossBetEngine:
             "freq_multiplier": freq_mult,
             "capture_mode": capture_mode,
             "capture_share_pct": round(capture_ratio * 100.0, 1),
+            "hero_outcome_id": hero_id,
+            "hero_outcome_title": hero_title,
+            "feeder_outcome_title": feeder_title,
+            "lead_account": lead_alias_used,
+            "lead_stake": lead_placed_stake,
+            "payout_est": int(round(lead_placed_stake * actual_hero_odds)),
+            "result": "PENDING",
+            "winning_outcome": None,
+            "net_profit_est": None,
             "actual_odds": actual_hero_odds,
             "actual_hero_pool": actual_hero_pool,
             "actual_feeder_pool": actual_opp_pool,
@@ -1966,11 +1999,8 @@ class MasterCrossBetEngine:
 
         analysis["auto_executed"] = True
         analysis["executed"] = True
+        analysis["result"] = "PENDING"
         analysis["executed_bets_count"] = len(executed_bets)
-        lead_placed_stake = max(
-            (int(b.get("amount", 0) or 0) for b in executed_bets if b.get("role") == "PRIMARY_HERO_COLLECTOR"),
-            default=0,
-        )
         if executed_bets and lead_placed_stake >= 500:
             self._pending_resolutions[streamer.lower()] = {
                 "pred_id": pred_id,
@@ -1980,6 +2010,7 @@ class MasterCrossBetEngine:
                 "title": analysis.get("title", ""),
                 "lead_stake": lead_placed_stake,
             }
+        self._persist_state(force=True)
 
         logger.success(
             f"🎉 Fleet Cross-Bet Complete in {elapsed_sec}s! Dispatched {len(executed_bets)} bets on {streamer} | "
@@ -2008,6 +2039,7 @@ class MasterCrossBetEngine:
 
         state = (pred.get("state") or pred.get("status") or "").upper()
         pred_id = pred.get("id")
+        resolved_changed = False
         if state == "RESOLVED" and pred.get("winning_outcome_id") and pred_id:
             win_oid = pred["winning_outcome_id"]
             streamer_won = _classify_streamer_win_outcome(
@@ -2017,6 +2049,7 @@ class MasterCrossBetEngine:
             )
             if streamer_won is not None:
                 self.learning_tracker.record_streamer_game_result(streamer, pred_id, streamer_won)
+                resolved_changed = True
             # Also learn whether pre-feeder public watcher money was right or wrong in this category
             snap = self._pred_watcher_picks.pop(pred_id, None)
             if snap and snap.get("watcher_outcome_id"):
@@ -2026,38 +2059,77 @@ class MasterCrossBetEngine:
                     snap.get("category", "other"),
                     watcher_won=(win_oid == snap["watcher_outcome_id"]),
                 )
+                resolved_changed = True
+
+        # Always settle matching bet_history + active_prediction records (even across restarts)
+        if pred_id and state in ("RESOLVED", "CANCELLED"):
+            win_oid = pred.get("winning_outcome_id")
+            win_title = next((o.get("title") for o in (pred.get("outcomes") or []) if o.get("id") == win_oid), None)
+            for h_rec in self.bet_history:
+                if h_rec.get("prediction_id") == pred_id and h_rec.get("result") in (None, "PENDING"):
+                    if state == "CANCELLED":
+                        h_rec["result"] = "CANCELLED"
+                        h_rec["winning_outcome"] = "Refunded"
+                        h_rec["net_profit_est"] = 0
+                    elif win_oid:
+                        won_h = (win_oid == h_rec.get("hero_outcome_id"))
+                        stake_h = int(h_rec.get("lead_stake") or 0)
+                        odds_h = float(h_rec.get("actual_odds") or 1.0)
+                        h_rec["result"] = "WON" if won_h else "LOST"
+                        h_rec["winning_outcome"] = win_title
+                        h_rec["net_profit_est"] = int(round(stake_h * max(0.0, odds_h - 1.0))) if won_h else -stake_h
+                        self.learning_tracker.record_resolution(
+                            streamer,
+                            pred_id,
+                            won=won_h,
+                            category=h_rec.get("category"),
+                            stake_amount=stake_h,
+                        )
+                    resolved_changed = True
+
+            if self.active_prediction and self.active_prediction.get("prediction_id") == pred_id:
+                self.active_prediction["pred_state"] = state
+                matched_h = next((h for h in self.bet_history if h.get("prediction_id") == pred_id), None)
+                if matched_h:
+                    self.active_prediction["result"] = matched_h.get("result")
+                    self.active_prediction["winning_outcome"] = matched_h.get("winning_outcome")
+                    self.active_prediction["net_profit_est"] = matched_h.get("net_profit_est")
 
         pending = self._pending_resolutions.get(streamer.lower())
-        if not pending or pred_id != pending["pred_id"]:
-            return
-        if state in ("ACTIVE", "LOCKED") and self.active_prediction and self.active_prediction.get("prediction_id") == pending["pred_id"]:
-            p_outs = pred.get("outcomes") or []
-            h_real = next((int(o.get("total_vote_amount", 0) or 0) for o in p_outs if o.get("id") == pending["hero_outcome_id"]), None)
-            tot_real = sum(int(o.get("total_vote_amount", 0) or 0) for o in p_outs)
-            if h_real and tot_real:
-                self.active_prediction["hero_pool_pts"] = h_real
-                self.active_prediction["feeder_pool_pts"] = max(0, tot_real - h_real)
-                self.active_prediction["total_points"] = tot_real
-                self.active_prediction["hero_odds"] = round(tot_real / h_real, 2)
-        if state == "RESOLVED" and pred.get("winning_outcome_id"):
-            won = (pred.get("winning_outcome_id") == pending["hero_outcome_id"])
-            self.learning_tracker.record_resolution(
-                streamer,
-                pred_id,
-                won=won,
-                category=pending.get("category"),
-                stake_amount=int(pending.get("lead_stake", 0) or 0),
-            )
-            self._pending_resolutions.pop(streamer.lower(), None)
-            tag = "✅ WON" if won else "❌ LOST"
-            logger.info(f"{tag} [Result] {streamer} '{pending['title']}' [{pending['strategy']}]")
-            if won and streamer.lower() in _NOTIFY_MILESTONES:
-                try:
-                    asyncio.get_running_loop().create_task(self._post_win_notify_check(streamer))
-                except RuntimeError:
-                    pass
-        elif state == "CANCELLED":
-            self._pending_resolutions.pop(streamer.lower(), None)
+        if pending and pred_id == pending["pred_id"]:
+            if state in ("ACTIVE", "LOCKED") and self.active_prediction and self.active_prediction.get("prediction_id") == pending["pred_id"]:
+                p_outs = pred.get("outcomes") or []
+                h_real = next((int(o.get("total_vote_amount", 0) or 0) for o in p_outs if o.get("id") == pending["hero_outcome_id"]), None)
+                tot_real = sum(int(o.get("total_vote_amount", 0) or 0) for o in p_outs)
+                if h_real and tot_real:
+                    self.active_prediction["hero_pool_pts"] = h_real
+                    self.active_prediction["feeder_pool_pts"] = max(0, tot_real - h_real)
+                    self.active_prediction["total_points"] = tot_real
+                    self.active_prediction["hero_odds"] = round(tot_real / h_real, 2)
+            if state == "RESOLVED" and pred.get("winning_outcome_id"):
+                won = (pred.get("winning_outcome_id") == pending["hero_outcome_id"])
+                self.learning_tracker.record_resolution(
+                    streamer,
+                    pred_id,
+                    won=won,
+                    category=pending.get("category"),
+                    stake_amount=int(pending.get("lead_stake", 0) or 0),
+                )
+                self._pending_resolutions.pop(streamer.lower(), None)
+                resolved_changed = True
+                tag = "✅ WON" if won else "❌ LOST"
+                logger.info(f"{tag} [Result] {streamer} '{pending['title']}' [{pending['strategy']}]")
+                if won and streamer.lower() in _NOTIFY_MILESTONES:
+                    try:
+                        asyncio.get_running_loop().create_task(self._post_win_notify_check(streamer))
+                    except RuntimeError:
+                        pass
+            elif state == "CANCELLED":
+                self._pending_resolutions.pop(streamer.lower(), None)
+                resolved_changed = True
+
+        if resolved_changed:
+            self._persist_state(force=True)
 
     async def check_single_streamer(self, streamer: str):
         """Polls a single streamer for active prediction and fires instant auto-bet safely within timer."""
@@ -2204,6 +2276,8 @@ class MasterCrossBetEngine:
 
                 tasks = [self.check_single_streamer(s) for s in to_check]
                 await asyncio.gather(*tasks, return_exceptions=True)
+                if cycle % 48 == 0:
+                    self._persist_state(force=True)
             except asyncio.CancelledError:
                 break
             except Exception as e:

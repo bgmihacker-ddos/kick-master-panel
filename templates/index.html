@@ -705,9 +705,22 @@
 
       const isExecuted = pred.auto_executed || pred.executed;
       const isWaiting = pred.waiting_for_consensus && !isExecuted;
-      const statusBanner = isExecuted 
+      const predResult = pred.result || 'PENDING';
+      const statusBanner = predResult === 'WON'
+        ? `<div style="text-align: center; padding: 10px 12px; background: rgba(83,252,24,0.18); border: 1px solid var(--kick-green); border-radius: 6px; color: var(--kick-green); font-weight: 700; font-size: 13px; margin-top: 8px;">
+             🏆 WON! Winner: ${pred.winning_outcome || pred.hero_outcome_title} ${pred.net_profit_est != null ? `(+${Number(pred.net_profit_est).toLocaleString()} pts Lead)` : ''}
+           </div>`
+        : predResult === 'LOST'
+        ? `<div style="text-align: center; padding: 10px 12px; background: rgba(248,81,73,0.16); border: 1px solid #f85149; border-radius: 6px; color: #f85149; font-weight: 700; font-size: 13px; margin-top: 8px;">
+             ❌ LOST — Winner: ${pred.winning_outcome || pred.feeder_outcome_title} ${pred.net_profit_est != null ? `(${Number(pred.net_profit_est).toLocaleString()} pts Lead)` : ''}
+           </div>`
+        : predResult === 'CANCELLED'
+        ? `<div style="text-align: center; padding: 10px 12px; background: rgba(139,148,158,0.15); border: 1px solid #8b949e; border-radius: 6px; color: #8b949e; font-weight: 700; font-size: 13px; margin-top: 8px;">
+             ⚪ CANCELLED — Stakes Refunded
+           </div>`
+        : isExecuted
         ? `<div style="text-align: center; padding: 10px 12px; background: rgba(0,231,1,0.15); border: 1px solid var(--kick-green); border-radius: 6px; color: var(--kick-green); font-weight: 700; font-size: 13px; margin-top: 8px;">
-             ✅ AUTO-BET EXECUTED ON FLEET (${pred.executed_bets_count || 'ALL'} accounts) — Execution Complete
+             ✅ AUTO-BET EXECUTED ON FLEET (${pred.executed_bets_count || 'ALL'} accounts) — Waiting Result
            </div>`
         : isWaiting
         ? `<div style="text-align: center; padding: 10px 12px; background: rgba(250,204,21,0.12); border: 1px solid #facc15; border-radius: 6px; color: #facc15; font-weight: 700; font-size: 13px; margin-top: 8px;">
@@ -752,7 +765,22 @@
         return;
       }
       c.innerHTML = '';
-      history.slice(0, 10).forEach(h => {
+      history.slice(0, 20).forEach(h => {
+        const resState = (h.result || 'PENDING').toUpperCase();
+        const badgeStyle = resState === 'WON'
+          ? 'background:rgba(83,252,24,0.16); color:#53fc18; border:1px solid rgba(83,252,24,0.4);'
+          : resState === 'LOST'
+          ? 'background:rgba(248,81,73,0.16); color:#f85149; border:1px solid rgba(248,81,73,0.4);'
+          : resState === 'CANCELLED'
+          ? 'background:rgba(139,148,158,0.16); color:#8b949e; border:1px solid rgba(139,148,158,0.4);'
+          : 'background:rgba(250,204,21,0.14); color:#facc15; border:1px solid rgba(250,204,21,0.35);';
+        const netTxt = (resState === 'WON' && h.net_profit_est != null)
+          ? ` +${Number(h.net_profit_est).toLocaleString()}`
+          : (resState === 'LOST' && h.net_profit_est != null)
+          ? ` ${Number(h.net_profit_est).toLocaleString()}`
+          : '';
+        const pickTxt = h.hero_outcome_title ? `Pick: <strong>${h.hero_outcome_title}</strong> (${(h.actual_odds || 1).toFixed(2)}x) &bull; ` : '';
+        const mainTxt = h.lead_stake ? `Lead: <strong>${Number(h.lead_stake).toLocaleString()}</strong> &bull; ` : '';
         const item = document.createElement('div');
         item.style.background = 'var(--bg-card)';
         item.style.border = '1px solid var(--border)';
@@ -760,13 +788,16 @@
         item.style.padding = '10px 12px';
         item.style.fontSize = '12px';
         item.innerHTML = `
-          <div style="display: flex; justify-content: space-between; font-weight: 700;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; font-weight: 700;">
             <span style="color: var(--kick-green);">🎯 ${h.title} (${h.streamer})</span>
-            <span style="color: var(--text-muted);">${h.timestamp}</span>
+            <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+              <span style="font-size:10px; font-weight:800; padding:2px 6px; border-radius:4px; ${badgeStyle}">${resState}${netTxt}</span>
+              <span style="color: var(--text-muted);">${h.timestamp}</span>
+            </div>
           </div>
-          <div style="display: flex; justify-content: space-between; color: var(--text-muted); margin-top: 4px;">
-            <span>Strategy: <strong>${h.strategy}</strong></span>
-            <span>Bets: <strong>${h.total_bets}</strong> (${h.total_points.toLocaleString()} pts)</span>
+          <div style="display: flex; justify-content: space-between; color: var(--text-muted); margin-top: 4px; flex-wrap: wrap; gap: 4px;">
+            <span>${pickTxt}Strategy: <strong>${h.strategy}</strong></span>
+            <span>${mainTxt}Bets: <strong>${h.total_bets}</strong> (${(h.total_points || 0).toLocaleString()} pts)</span>
           </div>
         `;
         c.appendChild(item);
