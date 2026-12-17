@@ -19,6 +19,7 @@ from loguru import logger
 
 from worker_client import WorkerNodeClient
 from state_store import FleetStateStore
+from realtime_predictions import KickPredictionStream
 
 IST_OFFSET = timedelta(hours=5, minutes=30)
 
@@ -2244,9 +2245,25 @@ class MasterCrossBetEngine:
         finally:
             self._inflight_streamers.discard(streamer)
 
+    async def _on_realtime_prediction(self, streamer: str, ev_name: str, pred: Dict[str, Any]):
+        """Handles live Centrifugo PredictionUpdated / PredictionCreated pushes even for overlapping bets."""
+        try:
+            self._check_resolved_prediction({"prediction": pred}, streamer)
+            state = (pred.get("state") or pred.get("status") or "").upper()
+            if state == "ACTIVE" and pred.get("id") not in self.processed_predictions:
+                asyncio.create_task(self.check_single_streamer(streamer))
+        except Exception as e:
+            logger.debug(f"[PredictionWS] Event dispatch notice ({streamer}/{ev_name}): {e}")
+
     async def run_loop(self):
-        """Central loop monitoring live predictions concurrently (live channels every 2.5s, full sweep every 15s)."""
+        """Central loop monitoring live predictions concurrently + Centrifugo WS for exact settlements."""
         logger.info("🎲 Master Cross-Bet Engine active: monitoring live predictions concurrently")
+        ws_tok = self.hero_token or next(
+            (v.get("token") for v in (self.hero_accounts_map or {}).values() if isinstance(v, dict) and v.get("token")),
+            None,
+        )
+        self._pred_ws = KickPredictionStream(self.target_streamers, ws_tok, self._on_realtime_prediction)
+        ws_task = asyncio.create_task(self._pred_ws.run_loop()) if ws_tok else None
         await asyncio.sleep(2)
         cycle = 0
 
@@ -2279,6 +2296,8 @@ class MasterCrossBetEngine:
                 if cycle % 48 == 0:
                     self._persist_state(force=True)
             except asyncio.CancelledError:
+                if ws_task:
+                    ws_task.cancel()
                 break
             except Exception as e:
                 logger.debug(f"[MasterCrossBet] Loop error: {e}")
