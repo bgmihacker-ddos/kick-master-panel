@@ -43,7 +43,7 @@ _SIDE_WORDS = {"attack", "defense", "attacker", "defender", "attacking", "defend
 # High-frequency + huge-pool channels keep selective EV skips & light feeders to avoid burning feeder ammo.
 _ALWAYS_SELECTIVE_HIGH_FREQ = {"nonstopgaming"}
 # Channels where fleet feeders genuinely move the pool (plus all LOW/MEDIUM frequency channels).
-_PRIORITY_ADJUST_STREAMERS = {"harshkhelraay", "hydraflick", "binks69"}
+_PRIORITY_ADJUST_STREAMERS = {"harshkhelraay", "hydraflick", "binks69", "vanshajsingh"}
 
 
 def _allows_pool_adjust_no_skip(
@@ -123,7 +123,6 @@ _REWARD_MILESTONES: Dict[str, List[int]] = {
     "hydraflick": [70000],                # 1000 Valorant Points — hard-lock >=70k
     "s8ul_sid": [90000, 180000],          # Lock 92.25k floor -> farm surplus to 180k (1000 gpay), hard-lock >=180k
     "nonstopgaming": [180333, 300000],     # Chase 180,333 directly -> lock buffer there -> chase 300k
-    "sikhwarrior": [50000],
     "soulzeref": [100000],                # Valorant Points Redeem — hard-lock >=100k
     "pinkcess": [250000],
     "binks69": [500000],                  # VP — hard-lock >=500k
@@ -628,7 +627,7 @@ class MasterCrossBetEngine:
         self.min_consensus_pct = float(self.config.get("min_consensus_pct", 55.0))
         self.target_streamers = self.config.get("streamers", [
             "harshkhelraay", "s8ul_sid", "hydraflick", "nonstopgaming",
-            "sikhwarrior", "soulzeref", "sherlock", "pinkcess", "binks69", "vanshajsingh"
+            "soulzeref", "pinkcess", "binks69", "vanshajsingh"
         ])
 
         self.processed_predictions = set()
@@ -1254,7 +1253,7 @@ class MasterCrossBetEngine:
         freq_mult = float(freq_profile["bet_multiplier"])
         vp_upi_priority = streamer.lower() in {
             "harshkhelraay", "s8ul_sid", "hydraflick", "nonstopgaming",
-            "soulzeref", "klurge", "binks69", "soulaman", "mortal", "sikhwarrior", "barisg", "levo", "vanshajsingh"
+            "soulzeref", "klurge", "binks69", "soulaman", "mortal", "barisg", "levo", "vanshajsingh"
         }
 
         # Precompute Tiered Main amounts + Reward Lock Shield + +EV Odds Guard
@@ -1474,11 +1473,15 @@ class MasterCrossBetEngine:
 
             def _scale_opp_orders(target_opp: int):
                 if target_opp < 50:
-                    return [], hero_pump, 0
-                scale = target_opp / opp_pump
+                    kept_hero = [o for o in orders if o[1] == hero_id]
+                    return kept_hero, hero_pump, 0
+                scale = target_opp / max(1, opp_pump)
                 scaled_orders = []
                 new_opp_pump = 0
                 for acc, oid, otitle, role, amt in orders:
+                    if oid == hero_id:
+                        scaled_orders.append((acc, oid, otitle, role, amt))
+                        continue
                     s_amt = int(amt * scale)
                     if s_amt >= 10:
                         scaled_orders.append((acc, oid, otitle, role, s_amt))
@@ -1491,6 +1494,13 @@ class MasterCrossBetEngine:
                 needed_for_22x = max(0, int(21.0 * hero_side_total) - feeder_pool_pts)
                 if opp_pump > needed_for_22x:
                     return _scale_opp_orders(needed_for_22x)
+            elif mains_stake_val < 1500 and strategy not in ("side_odds_pump", "controlled_funnel"):
+                # Low-Main Feeder Conservation Guard: avoid burning 50k+ feeders when Mains are broke/micro (<1.5k)
+                if mains_stake_val <= 0:
+                    return [], 0, 0
+                opp_cap = max(1500, mains_stake_val * 4)
+                if opp_pump > opp_cap:
+                    return _scale_opp_orders(opp_cap)
             elif force_odds_pump and opp_pump > 0:
                 # Trim proportionally only if full pump overshoots +EV cushion (keeps surplus feeders when pool is small)
                 hero_side_total = max(1, hero_pool_pts + mains_stake_val + hero_pump)
@@ -1504,7 +1514,13 @@ class MasterCrossBetEngine:
         total_est_pre = hero_den_pre + feeder_pool_pts + est_opp_feed
         pre_projected_odds = (total_est_pre / hero_den_pre) if total_est_pre > 0 else live_hero_odds
 
-        if pool_adjust_mode and strategy not in ("side_odds_pump", "controlled_funnel") and (hero_pool_pts + feeder_pool_pts) > 0 and pre_projected_odds < ev_target_raw:
+        if (
+            pool_adjust_mode
+            and total_mains_stake >= 1500
+            and strategy not in ("side_odds_pump", "controlled_funnel")
+            and (hero_pool_pts + feeder_pool_pts) > 0
+            and pre_projected_odds < ev_target_raw
+        ):
             capture_mode = "ODDS_ADJUST_PUMP"
             planned_feeders, est_hero_feed, est_opp_feed = _plan_feeder_orders(total_mains_stake, capture_ratio, force_odds_pump=True)
             hero_den_pre = max(1, hero_pool_pts + total_mains_stake + est_hero_feed)
