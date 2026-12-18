@@ -43,7 +43,7 @@ _SIDE_WORDS = {"attack", "defense", "attacker", "defender", "attacking", "defend
 # High-frequency + huge-pool channels keep selective EV skips & light feeders to avoid burning feeder ammo.
 _ALWAYS_SELECTIVE_HIGH_FREQ = {"nonstopgaming"}
 # Channels where fleet feeders genuinely move the pool (plus all LOW/MEDIUM frequency channels).
-_PRIORITY_ADJUST_STREAMERS = {"harshkhelraay", "hydraflick", "binks69", "vanshajsingh"}
+_PRIORITY_ADJUST_STREAMERS = {"harshkhelraay", "hydraflick", "binks69", "vanshajsingh", "bossarmyff"}
 
 
 def _allows_pool_adjust_no_skip(
@@ -127,6 +127,7 @@ _REWARD_MILESTONES: Dict[str, List[int]] = {
     "pinkcess": [250000],
     "binks69": [500000],                  # VP — hard-lock >=500k
     "vanshajsingh": [100000],             # VALORANT POINTS (2K) — hard-lock >=100k
+    "bossarmyff": [65000, 90000, 130000], # 250 / 350 / 550 UPI — hard-lock >=130k
 }
 
 # Notify-only checkpoints (alerts Telegram without locking/stopping the chase toward _REWARD_MILESTONES)
@@ -627,7 +628,7 @@ class MasterCrossBetEngine:
         self.min_consensus_pct = float(self.config.get("min_consensus_pct", 55.0))
         self.target_streamers = self.config.get("streamers", [
             "harshkhelraay", "s8ul_sid", "hydraflick", "nonstopgaming",
-            "soulzeref", "pinkcess", "binks69", "vanshajsingh"
+            "soulzeref", "pinkcess", "binks69", "vanshajsingh", "bossarmyff"
         ])
 
         self.processed_predictions = set()
@@ -1242,7 +1243,7 @@ class MasterCrossBetEngine:
         freq_mult = float(freq_profile["bet_multiplier"])
         vp_upi_priority = streamer.lower() in {
             "harshkhelraay", "s8ul_sid", "hydraflick", "nonstopgaming",
-            "soulzeref", "klurge", "binks69", "soulaman", "mortal", "barisg", "levo", "vanshajsingh"
+            "soulzeref", "klurge", "binks69", "soulaman", "mortal", "barisg", "levo", "vanshajsingh", "bossarmyff"
         }
 
         # Precompute Tiered Main amounts + Reward Lock Shield + +EV Odds Guard
