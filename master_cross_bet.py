@@ -123,7 +123,7 @@ _REWARD_MILESTONES: Dict[str, List[int]] = {
     "hydraflick": [80000],                # 1000 Valorant Points — hard-lock >=80k (updated cost)
     "s8ul_sid": [90000, 180000],          # Lock 92.25k floor -> farm surplus to 180k (1000 gpay), hard-lock >=180k
     "nonstopgaming": [180333, 300000],     # Chase 180,333 directly -> lock buffer there -> chase 300k
-    "soulzeref": [100000],                # Valorant Points Redeem — hard-lock >=100k
+    "soulzeref": [110000],                # Valorant Points Redeem — hard-lock >=110k (updated cost)
     "pinkcess": [250000],
     "binks69": [500000],                  # VP — hard-lock >=500k
     "vanshajsingh": [100000],             # VALORANT POINTS (2K) — hard-lock >=100k
